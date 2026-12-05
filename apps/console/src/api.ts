@@ -1495,3 +1495,75 @@ export async function executeDatabaseQuery(
   );
   return body.result;
 }
+
+// ===== MCP (Model Context Protocol) & Agent API Keys =====
+
+export interface MCPConfig {
+  enabled: boolean;
+  allowWriteTools: boolean;
+  requireEngBounds: boolean;
+  writableChannelIds: string[];
+  writableTagIds: string[];
+}
+
+export interface MCPToolSummary {
+  name: string;
+  description: string;
+  minRole: 'viewer' | 'operator' | 'engineer' | 'admin' | string;
+  isWrite: boolean;
+}
+
+export interface MCPConfigResponse {
+  ok: boolean;
+  config: MCPConfig;
+  endpointPath: string;
+  protocolVersion: string;
+  toolCounts: {
+    readOnly: number;
+    write: number;
+    total: number;
+  };
+  tools: MCPToolSummary[];
+}
+
+export type AgentKeyRole = 'viewer' | 'operator' | 'engineer';
+
+export interface AgentAPIKey {
+  id: string;
+  name: string;
+  prefix: string;
+  role: AgentKeyRole;
+  createdAt: number;
+  createdBy: string;
+  expiresAt?: number;
+  lastUsedAt?: number;
+}
+
+export interface CreateAgentAPIKeyRequest {
+  name: string;
+  role: AgentKeyRole;
+  expiresInDays?: number;
+}
+
+export interface CreateAgentAPIKeyResponse {
+  ok: boolean;
+  key: AgentAPIKey;
+  plaintextKey: string;
+}
+
+export const fetchMCPConfig = (): Promise<MCPConfigResponse> =>
+  apiJson<MCPConfigResponse>('/api/mcp/config', undefined, '加载 MCP 配置失败');
+
+export const updateMCPConfig = (patch: Partial<MCPConfig>): Promise<{ ok: boolean; config: MCPConfig }> =>
+  apiJson<{ ok: boolean; config: MCPConfig }>('/api/mcp/config', jsonPut(patch), '保存 MCP 配置失败');
+
+export async function fetchMCPKeys(): Promise<AgentAPIKey[]> {
+  const body = await apiJson<{ ok: boolean; keys: AgentAPIKey[] }>('/api/mcp/keys', undefined, '加载 Agent API Key 列表失败');
+  return body.keys ?? [];
+}
+
+export const createMCPKey = (req: CreateAgentAPIKeyRequest): Promise<CreateAgentAPIKeyResponse> =>
+  apiJson<CreateAgentAPIKeyResponse>('/api/mcp/keys', jsonPost(req), '签发 Agent API Key 失败');
+
+export const deleteMCPKey = (id: string): Promise<void> =>
+  apiVoid(`/api/mcp/keys/${enc(id)}`, { method: 'DELETE' }, '吊销 Agent API Key 失败');

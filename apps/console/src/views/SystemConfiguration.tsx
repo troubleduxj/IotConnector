@@ -14,6 +14,7 @@ import { useI18n } from '../i18n';
 import { useAuth, ROLE_MIN_HINT } from '../auth';
 import { toast } from '../components/Toast';
 import { confirmDialog } from '../components/confirm';
+import McpSettingsSection from './McpSettingsSection';
 
 /**
  * 系统配置（FR-M9-06/07）：全部卡片接真实数据源——
@@ -33,7 +34,7 @@ export default function SystemConfiguration({ onNavigate }: { onNavigate?: (view
   const [rollbackBusy, setRollbackBusy] = useState<number | null>(null);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [auditFilter, setAuditFilter] = useState('');
-  const [tab, setTab] = useState<'config' | 'versions' | 'users' | 'audit'>('config');
+  const [tab, setTab] = useState<'config' | 'mcp' | 'versions' | 'users' | 'audit'>('config');
   const [newUser, setNewUser] = useState({ username: '', password: '', role: 'operator' as ConsoleUser['role'] });
   const [resetTarget, setResetTarget] = useState<string | null>(null);
   const [resetPw, setResetPw] = useState('');
@@ -331,6 +332,15 @@ export default function SystemConfiguration({ onNavigate }: { onNavigate?: (view
         >
           {t('sys.title')}
         </button>
+        <button
+          data-testid="sys-tab-mcp"
+          onClick={() => setTab('mcp')}
+          className={`px-4 py-2 text-sm font-bold border-b-2 -mb-px transition-colors ${
+            tab === 'mcp' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-400 hover:text-slate-600'
+          }`}
+        >
+          {t('sys.mcp.tab')}
+        </button>
         {canEngineer && (
           <button
             onClick={() => setTab('versions')}
@@ -362,6 +372,8 @@ export default function SystemConfiguration({ onNavigate }: { onNavigate?: (view
           </button>
         )}
       </div>
+
+      {tab === 'mcp' && <McpSettingsSection />}
 
       {tab === 'config' && (
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">

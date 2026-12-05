@@ -17,6 +17,7 @@ import (
 	"github.com/factorybridge/iotconnector/gateway-go/internal/auth"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/config"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/db"
+	"github.com/factorybridge/iotconnector/gateway-go/internal/mcp"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/northbound"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/shadow"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/storage"
@@ -62,6 +63,8 @@ type Server struct {
 	recipeDlMu          sync.Mutex
 	recipeDownloadsMem  []recipeDownload
 	scriptEngine        *scriptEngine
+	mcpKeys             *mcpKeyStore
+	mcpServer           *mcp.Server
 	// runtime 负责采集样本的分发（F6），HTTP 处理函数不再直接参与。
 	runtime *Runtime
 }
@@ -209,6 +212,8 @@ func NewServerWithOptions(cfg config.Config, engine *acquisition.Engine, options
 	server.taskEngine = newStorageTaskEngine(server)
 	server.scriptEngine = newScriptEngine(server)
 	server.scriptEngine.configure()
+	server.mcpKeys = newMCPKeyStore(options.StateDB)
+	server.mcpServer = server.buildMCPServer()
 	server.runtime = &Runtime{server: server}
 	engine.SetOnSample(server.runtime.onSample)
 	engine.SetOnStatus(func(status acquisition.ChannelStatus) {

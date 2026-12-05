@@ -103,14 +103,14 @@ func newWebHandler(dir string) (http.Handler, func() error) {
 	}), root.Close
 }
 
-// withWeb 把非 /api、非 /ws、非 /metrics 的请求交给静态文件处理器。
+// withWeb 把非 /api、非 /mcp、非 /ws、非 /metrics 的请求交给静态文件处理器。
 func withWeb(api http.Handler, web http.Handler) http.Handler {
 	if web == nil {
 		return api
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/") || p == "/api" || p == "/ws" || p == "/metrics" {
+		if strings.HasPrefix(p, "/api/") || p == "/api" || p == "/mcp" || p == "/ws" || p == "/metrics" {
 			api.ServeHTTP(w, r)
 			return
 		}

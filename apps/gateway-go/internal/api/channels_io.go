@@ -310,6 +310,8 @@ func openAPIPathParameters(path string) []map[string]any {
 
 func openAPITagForPath(path string) string {
 	switch {
+	case path == "/mcp", strings.HasPrefix(path, "/api/mcp"):
+		return "MCP & AI"
 	case strings.Contains(path, "/opcua/"), path == "/api/system/opcua-cert":
 		return "OPC UA"
 	case strings.Contains(path, "/rdb/"):
@@ -381,6 +383,10 @@ func openAPIRequestSchema(method, path string) string {
 		return "#/components/schemas/ScriptConfig"
 	case "post /api/storage-tasks", "put /api/storage-tasks/{taskID}":
 		return "#/components/schemas/StorageTask"
+	case "put /api/mcp/config":
+		return "#/components/schemas/MCPConfig"
+	case "post /api/mcp/keys":
+		return "#/components/schemas/CreateAgentAPIKeyRequest"
 	}
 	return ""
 }
@@ -432,6 +438,24 @@ func openAPIResponseSchema(method, path string) any {
 		return map[string]any{"type": "object", "properties": map[string]any{
 			"ok":       map[string]any{"type": "boolean"},
 			"versions": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/ConfigVersion"}},
+		}}
+	case "get /api/mcp/config":
+		return map[string]any{"type": "object", "properties": map[string]any{
+			"ok":              map[string]any{"type": "boolean"},
+			"config":          map[string]any{"$ref": "#/components/schemas/MCPConfig"},
+			"endpointPath":    map[string]any{"type": "string"},
+			"protocolVersion": map[string]any{"type": "string"},
+		}}
+	case "get /api/mcp/keys":
+		return map[string]any{"type": "object", "properties": map[string]any{
+			"ok":   map[string]any{"type": "boolean"},
+			"keys": map[string]any{"type": "array", "items": map[string]any{"$ref": "#/components/schemas/AgentAPIKey"}},
+		}}
+	case "post /api/mcp/keys":
+		return map[string]any{"type": "object", "properties": map[string]any{
+			"ok":           map[string]any{"type": "boolean"},
+			"key":          map[string]any{"$ref": "#/components/schemas/AgentAPIKey"},
+			"plaintextKey": map[string]any{"type": "string"},
 		}}
 	}
 	return nil
@@ -796,6 +820,38 @@ func openAPISchemas() map[string]any {
 				"savedAt": map[string]any{"type": "integer"},
 				"actor":   map[string]any{"type": "string"},
 				"sha256":  map[string]any{"type": "string"},
+			},
+		},
+		"MCPConfig": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"enabled":            map[string]any{"type": "boolean"},
+				"allowWriteTools":    map[string]any{"type": "boolean"},
+				"requireEngBounds":   map[string]any{"type": "boolean"},
+				"writableChannelIds": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"writableTagIds":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+		},
+		"AgentAPIKey": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":         map[string]any{"type": "string"},
+				"name":       map[string]any{"type": "string"},
+				"prefix":     map[string]any{"type": "string"},
+				"role":       map[string]any{"type": "string", "enum": []string{"viewer", "operator", "engineer"}},
+				"createdAt":  map[string]any{"type": "integer"},
+				"createdBy":  map[string]any{"type": "string"},
+				"expiresAt":  map[string]any{"type": "integer"},
+				"lastUsedAt": map[string]any{"type": "integer"},
+			},
+		},
+		"CreateAgentAPIKeyRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"name"},
+			"properties": map[string]any{
+				"name":          map[string]any{"type": "string"},
+				"role":          map[string]any{"type": "string", "enum": []string{"viewer", "operator", "engineer"}},
+				"expiresInDays": map[string]any{"type": "integer"},
 			},
 		},
 	}

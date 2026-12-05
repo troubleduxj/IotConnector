@@ -116,13 +116,18 @@ func (s *Server) authenticateRequest(r *http.Request) (auth.Principal, int, stri
 // devPrincipal 是 --dev-no-auth 下所有请求的身份。审计中可据此区分开发期操作。
 var devPrincipal = auth.Principal{UserID: "dev", Username: "dev(no-auth)", Role: RoleAdmin}
 
-// authenticateToken 依次尝试用户会话与静态 API 令牌。
+// authenticateToken 依次尝试用户会话、专用 Agent API Key 与静态 API 令牌。
 func (s *Server) authenticateToken(ctx context.Context, token string) (auth.Principal, bool) {
 	if token == "" {
 		return auth.Principal{}, false
 	}
 	if s.users != nil {
 		if p, ok := s.users.Authenticate(ctx, token); ok {
+			return p, true
+		}
+	}
+	if s.mcpKeys != nil {
+		if p, ok := s.mcpKeys.Authenticate(ctx, token); ok {
 			return p, true
 		}
 	}

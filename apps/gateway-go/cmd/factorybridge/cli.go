@@ -49,6 +49,7 @@ func init() {
 	register(command{name: "service", summary: "安装/卸载/启停系统服务（Windows 服务或 systemd）", run: cmdService})
 	register(command{name: "config", summary: "查看与导出 gateway.db 中保存的配置版本（list/export）", run: cmdConfig})
 	register(command{name: "user", summary: "管理用户（create/list/passwd/role/unlock/disable/enable/delete）", run: cmdUser})
+	register(command{name: "mcp", summary: "启动本地 stdio ↔ 网关 /mcp 的 MCP 协议桥接（供桌面 AI Agent 调用）", run: cmdMCP})
 	register(command{name: "version", summary: "显示版本、提交号与构建时间", run: cmdVersion})
 	register(command{name: "help", summary: "显示帮助", run: cmdHelp})
 }

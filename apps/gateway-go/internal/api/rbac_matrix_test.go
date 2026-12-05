@@ -83,6 +83,14 @@ var expectedRoutePolicy = map[string]string{
 	"POST /api/system/config-restore":      "admin",
 	"POST /api/system/factory-reset":       "admin",
 	"GET /api/system/openapi.json":         "operator",
+	"POST /mcp":                            "viewer",
+	"GET /mcp":                             "viewer",
+	"DELETE /mcp":                          "viewer",
+	"GET /api/mcp/config":                  "viewer",
+	"PUT /api/mcp/config":                  "admin",
+	"GET /api/mcp/keys":                    "admin",
+	"POST /api/mcp/keys":                   "admin",
+	"DELETE /api/mcp/keys/{keyID}":         "admin",
 }
 
 func policyName(a access) string {

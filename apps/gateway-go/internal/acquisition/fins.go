@@ -3,6 +3,7 @@ package acquisition
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -23,6 +24,14 @@ type finsAddress struct {
 	isBit bool
 }
 
+type finsEndCodeError struct {
+	code uint16
+}
+
+func (e *finsEndCodeError) Error() string {
+	return fmt.Sprintf("FINS end code 0x%04x", e.code)
+}
+
 func parseFINSAddress(address string) (finsAddress, error) {
 	matches := finsAddressPattern.FindStringSubmatch(strings.ToUpper(strings.TrimSpace(address)))
 	if len(matches) != 4 {
@@ -32,32 +41,72 @@ func parseFINSAddress(address string) (finsAddress, error) {
 	if err != nil {
 		return finsAddress{}, fmt.Errorf("invalid FINS address %q: %w", address, err)
 	}
-	area := map[string]byte{"D": 0x82, "W": 0xB1, "CIO": 0xB0, "H": 0xB2}[matches[1]]
-	result := finsAddress{area: area, word: uint16(word)}
+	wordAreas := map[string]byte{"D": 0x82, "W": 0xB1, "CIO": 0xB0, "H": 0xB2}
+	bitAreas := map[string]byte{"D": 0x02, "W": 0x31, "CIO": 0x30, "H": 0x32}
+	result := finsAddress{area: wordAreas[matches[1]], word: uint16(word)}
 	if matches[3] != "" {
 		bit, parseErr := strconv.ParseUint(matches[3], 10, 8)
-		if parseErr != nil || bit > 15 || matches[1] != "CIO" {
+		if parseErr != nil || bit > 15 {
 			return finsAddress{}, fmt.Errorf("invalid FINS bit address %q", address)
 		}
-		result.area, result.bit, result.isBit = 0x30, byte(bit), true
+		result.area, result.bit, result.isBit = bitAreas[matches[1]], byte(bit), true
 	}
 	return result, nil
 }
 
 type finsDriver struct {
-	channel   Channel
-	tags      []Tag
-	publish   func(Sample)
-	setStatus func(ChannelStatus)
-	mu        sync.Mutex
-	conn      net.Conn
-	cancel    context.CancelFunc
-	done      chan struct{}
-	sid       byte
+	channel       Channel
+	tags          []Tag
+	publish       func(Sample)
+	setStatus     func(ChannelStatus)
+	skipHandshake bool
+	clientNode    byte
+	serverNode    byte
+	mu            sync.Mutex
+	conn          net.Conn
+	cancel        context.CancelFunc
+	done          chan struct{}
+	sid           byte
 }
 
 func newFinsDriver(channel Channel, tags []Tag, publish func(Sample), setStatus func(ChannelStatus)) Driver {
-	return &finsDriver{channel: channel, tags: tags, publish: publish, setStatus: setStatus}
+	skipHandshake := false
+	clientNode := byte(1)
+	serverNode := byte(1)
+	if channel.Params != nil {
+		if v, ok := channel.Params["skipHandshake"].(bool); ok {
+			skipHandshake = v
+		}
+		if v, ok := parseParamByte(channel.Params["sourceNode"]); ok && v > 0 {
+			clientNode = v
+		}
+		if v, ok := parseParamByte(channel.Params["destNode"]); ok && v > 0 {
+			serverNode = v
+		}
+	}
+	return &finsDriver{
+		channel:       channel,
+		tags:          tags,
+		publish:       publish,
+		setStatus:     setStatus,
+		skipHandshake: skipHandshake,
+		clientNode:    clientNode,
+		serverNode:    serverNode,
+	}
+}
+
+func parseParamByte(v any) (byte, bool) {
+	switch n := v.(type) {
+	case int:
+		if n >= 0 && n <= 255 {
+			return byte(n), true
+		}
+	case float64:
+		if n >= 0 && n <= 255 {
+			return byte(n), true
+		}
+	}
+	return 0, false
 }
 
 func (d *finsDriver) Start(parent context.Context) error {
@@ -70,7 +119,11 @@ func (d *finsDriver) Start(parent context.Context) error {
 	d.cancel = cancel
 	d.done = make(chan struct{})
 	d.mu.Unlock()
-	go d.loop(ctx, d.done)
+	go func() {
+		defer close(d.done)
+		runPollLoop(ctx, d.channel, 200*time.Millisecond, d.tags, d.Read, d.publish, d.setStatus)
+		d.setStatus(ChannelStatus{ID: d.channel.ID, State: "disabled", Detail: "stopped"})
+	}()
 	return nil
 }
 
@@ -94,13 +147,34 @@ func (d *finsDriver) Stop(ctx context.Context) error {
 
 func (d *finsDriver) Read(ctx context.Context, tags []Tag) ([]Sample, error) {
 	result := make([]Sample, 0, len(tags))
+	var firstErr error
+	good := 0
 	for _, tag := range tags {
 		value, err := d.readTag(ctx, tag)
-		if err != nil {
-			return nil, fmt.Errorf("FINS read %s: %w", tag.Address, err)
-		}
 		now := time.Now().UnixMilli()
+		if err != nil {
+			var endErr *finsEndCodeError
+			if errors.As(err, &endErr) {
+				result = append(result, Sample{TagID: tag.ID, Quality: QualityBad, SampledAt: now, ReceivedAt: now})
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if good == 0 && len(result) == 0 {
+				return nil, fmt.Errorf("FINS read %s: %w", tag.Address, err)
+			}
+			result = append(result, Sample{TagID: tag.ID, Quality: QualityBad, SampledAt: now, ReceivedAt: now})
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		good++
 		result = append(result, Sample{TagID: tag.ID, Value: value, Quality: QualityGood, SampledAt: now, ReceivedAt: now})
+	}
+	if len(tags) > 0 && good == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	return result, nil
 }
@@ -120,7 +194,7 @@ func (d *finsDriver) Write(ctx context.Context, tag Tag, value Value) error {
 		if value.Bool == nil {
 			return fmt.Errorf("FINS bit write requires bool value")
 		}
-		frame = finsWriteBit(address, *value.Bool)
+		frame = finsWriteBitNodes(address, *value.Bool, d.serverNode, d.clientNode)
 	} else {
 		if value.Number == nil {
 			return fmt.Errorf("FINS numeric write requires numeric value")
@@ -129,52 +203,26 @@ func (d *finsDriver) Write(ctx context.Context, tag Tag, value Value) error {
 		if err != nil {
 			return err
 		}
-		frame = finsWriteWords(address, words)
+		frame = finsWriteWordsNodes(address, words, d.serverNode, d.clientNode)
 	}
 	_, err = d.transceiveLocked(ctx, frame)
 	if err != nil {
-		d.closeLocked()
+		var endErr *finsEndCodeError
+		if !errors.As(err, &endErr) {
+			d.closeLocked()
+		}
 	}
 	return err
 }
 
 func (d *finsDriver) Test(ctx context.Context, tags []Tag) error {
 	if len(tags) == 0 {
-		return fmt.Errorf("FINS test requires at least one tag")
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.ensureConnectedLocked(ctx)
 	}
 	_, err := d.readTag(ctx, tags[0])
 	return err
-}
-
-func (d *finsDriver) loop(ctx context.Context, done chan struct{}) {
-	defer close(done)
-	interval := time.Duration(d.channel.PollIntervalMs) * time.Millisecond
-	if interval < 200*time.Millisecond {
-		interval = 200 * time.Millisecond
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "disabled", Detail: "stopped"})
-			return
-		default:
-		}
-		started := time.Now()
-		if samples, err := d.Read(ctx, d.tags); err != nil {
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "offline", Detail: err.Error()})
-		} else {
-			for _, sample := range samples {
-				d.publish(sample)
-			}
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "online", Detail: fmt.Sprintf("OK %dms", time.Since(started).Milliseconds())})
-		}
-		select {
-		case <-ctx.Done():
-		case <-ticker.C:
-		}
-	}
 }
 
 func (d *finsDriver) readTag(ctx context.Context, tag Tag) (Value, error) {
@@ -193,13 +241,16 @@ func (d *finsDriver) readTag(ctx context.Context, tag Tag) (Value, error) {
 	}
 	var frame []byte
 	if address.isBit {
-		frame = finsReadBit(address)
+		frame = finsReadBitNodes(address, d.serverNode, d.clientNode)
 	} else {
-		frame = finsReadWords(address, count)
+		frame = finsReadWordsNodes(address, count, d.serverNode, d.clientNode)
 	}
 	data, err := d.transceiveLocked(ctx, frame)
 	if err != nil {
-		d.closeLocked()
+		var endErr *finsEndCodeError
+		if !errors.As(err, &endErr) {
+			d.closeLocked()
+		}
 		return Value{}, err
 	}
 	value, err := decodeFINSValue(data, tag.DataType, address.isBit)
@@ -222,6 +273,55 @@ func (d *finsDriver) ensureConnectedLocked(ctx context.Context) error {
 		return fmt.Errorf("FINS connect %s:%d: %w", d.channel.Host, d.channel.Port, err)
 	}
 	d.conn = conn
+	if !d.skipHandshake {
+		if err := d.handshakeLocked(ctx); err != nil {
+			d.closeLocked()
+			return err
+		}
+	}
+	return nil
+}
+
+// handshakeLocked executes the standard FINS/TCP node address exchange (cmd 0x00000000 -> 0x00000001)
+// required by real Omron CJ2/NJ/NX PLCs to negotiate client (SA1) and server (DA1) node addresses.
+func (d *finsDriver) handshakeLocked(ctx context.Context) error {
+	req := make([]byte, 20)
+	copy(req[:4], []byte("FINS"))
+	binary.BigEndian.PutUint32(req[4:8], 12)
+	binary.BigEndian.PutUint32(req[8:12], 0x00000000) // FINS/TCP node address data send
+	binary.BigEndian.PutUint32(req[12:16], 0)
+	binary.BigEndian.PutUint32(req[16:20], 0) // 0 = request auto-assigned client node
+
+	deadline := time.Now().Add(4 * time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	if err := d.conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	if _, err := d.conn.Write(req); err != nil {
+		return fmt.Errorf("FINS handshake write: %w", err)
+	}
+	resp := make([]byte, 24)
+	if _, err := io.ReadFull(d.conn, resp); err != nil {
+		return fmt.Errorf("FINS handshake read: %w", err)
+	}
+	if string(resp[:4]) != "FINS" {
+		return fmt.Errorf("FINS handshake invalid header")
+	}
+	cmd := binary.BigEndian.Uint32(resp[8:12])
+	errCode := binary.BigEndian.Uint32(resp[12:16])
+	if cmd != 0x00000001 || errCode != 0 {
+		return fmt.Errorf("FINS handshake rejected cmd=0x%08x err=0x%08x", cmd, errCode)
+	}
+	clientNode := byte(binary.BigEndian.Uint32(resp[16:20]))
+	serverNode := byte(binary.BigEndian.Uint32(resp[20:24]))
+	if clientNode != 0 {
+		d.clientNode = clientNode
+	}
+	if serverNode != 0 {
+		d.serverNode = serverNode
+	}
 	return nil
 }
 
@@ -266,7 +366,7 @@ func (d *finsDriver) transceiveLocked(ctx context.Context, frame []byte) ([]byte
 			return nil, fmt.Errorf("FINS/TCP error 0x%08x", binary.BigEndian.Uint32(body[4:8]))
 		}
 		if len(body) >= 22 {
-			return nil, fmt.Errorf("FINS end code 0x%04x", binary.BigEndian.Uint16(body[20:22]))
+			return nil, &finsEndCodeError{code: binary.BigEndian.Uint16(body[20:22])}
 		}
 		return nil, io.ErrUnexpectedEOF
 	}
@@ -291,34 +391,42 @@ func finsWrap(payload []byte) []byte {
 }
 
 func finsHeader() []byte {
-	return []byte{0x80, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00}
+	return finsHeaderNodes(0x01, 0x01)
+}
+
+func finsHeaderNodes(da1, sa1 byte) []byte {
+	return []byte{0x80, 0x00, 0x02, 0x00, da1, 0x00, 0x00, sa1, 0x00, 0x00}
 }
 
 func finsAddressBytes(address finsAddress) []byte {
-	result := make([]byte, 2)
-	binary.BigEndian.PutUint16(result, address.word)
+	result := make([]byte, 3)
+	binary.BigEndian.PutUint16(result[0:2], address.word)
 	if address.isBit {
-		result = append(result, address.bit)
+		result[2] = address.bit
 	}
 	return result
 }
 
 func finsReadWords(address finsAddress, count uint16) []byte {
-	payload := append(finsHeader(), 0x01, 0x01, address.area)
+	return finsReadWordsNodes(address, count, 0x01, 0x01)
+}
+
+func finsReadWordsNodes(address finsAddress, count uint16, da1, sa1 byte) []byte {
+	payload := append(finsHeaderNodes(da1, sa1), 0x01, 0x01, address.area)
 	payload = append(payload, finsAddressBytes(address)...)
 	countBytes := make([]byte, 2)
 	binary.BigEndian.PutUint16(countBytes, count)
 	return finsWrap(append(payload, countBytes...))
 }
 
-func finsReadBit(address finsAddress) []byte {
-	payload := append(finsHeader(), 0x01, 0x01, 0x30)
+func finsReadBitNodes(address finsAddress, da1, sa1 byte) []byte {
+	payload := append(finsHeaderNodes(da1, sa1), 0x01, 0x01, address.area)
 	payload = append(payload, finsAddressBytes(address)...)
 	return finsWrap(append(payload, 0x00, 0x01))
 }
 
-func finsWriteWords(address finsAddress, words []uint16) []byte {
-	payload := append(finsHeader(), 0x01, 0x02, address.area)
+func finsWriteWordsNodes(address finsAddress, words []uint16, da1, sa1 byte) []byte {
+	payload := append(finsHeaderNodes(da1, sa1), 0x01, 0x02, address.area)
 	payload = append(payload, finsAddressBytes(address)...)
 	countBytes := make([]byte, 2)
 	binary.BigEndian.PutUint16(countBytes, uint16(len(words)))
@@ -331,8 +439,8 @@ func finsWriteWords(address finsAddress, words []uint16) []byte {
 	return finsWrap(payload)
 }
 
-func finsWriteBit(address finsAddress, value bool) []byte {
-	payload := append(finsHeader(), 0x01, 0x02, 0x30)
+func finsWriteBitNodes(address finsAddress, value bool, da1, sa1 byte) []byte {
+	payload := append(finsHeaderNodes(da1, sa1), 0x01, 0x02, address.area)
 	payload = append(payload, finsAddressBytes(address)...)
 	payload = append(payload, 0x00, 0x01)
 	if value {

@@ -33,6 +33,7 @@ var settingSpecs = map[string]settingSpec{
 	"host":          {"FB_HOST", "GATEWAY_GO_HOST", "host"},
 	"port":          {"FB_PORT", "GATEWAY_GO_PORT", "port"},
 	"logLevel":      {"FB_LOG_LEVEL", "GATEWAY_GO_LOG_LEVEL", "logLevel"},
+	"logFile":       {"FB_LOG_FILE", "GATEWAY_GO_LOG_FILE", "logFile"},
 	"webDir":        {"FB_WEB_DIR", "GATEWAY_GO_WEB_DIR", "webDir"},
 	"tlsCert":       {"FB_TLS_CERT", "GATEWAY_GO_TLS_CERT", "tls.cert"},
 	"tlsKey":        {"FB_TLS_KEY", "GATEWAY_GO_TLS_KEY", "tls.key"},

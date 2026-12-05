@@ -9,12 +9,14 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/dop251/goja"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/acquisition"
+	"github.com/factorybridge/iotconnector/gateway-go/internal/domain"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/scriptworker"
 )
 
@@ -43,17 +45,29 @@ type scriptStat struct {
 
 const maxScriptCodeBytes = 64 * 1024
 
+type scriptTimer struct {
+	stop       chan struct{}
+	intervalMs int
+}
+
 type scriptEngine struct {
 	host    runtimeHost
 	mu      sync.Mutex
 	outputs map[string][]string
 	stats   map[string]scriptStat
-	timers  map[string]chan struct{}
+	timers  map[string]scriptTimer
 	last    map[string]any
 }
 
 func newScriptEngine(host runtimeHost) *scriptEngine {
-	return &scriptEngine{host: host, outputs: map[string][]string{}, stats: map[string]scriptStat{}, timers: map[string]chan struct{}{}, last: map[string]any{}}
+	return &scriptEngine{host: host, outputs: map[string][]string{}, stats: map[string]scriptStat{}, timers: map[string]scriptTimer{}, last: map[string]any{}}
+}
+
+func effectiveScriptIntervalMs(ms int) int {
+	if ms < 500 {
+		return 500
+	}
+	return ms
 }
 
 func (e *scriptEngine) configure() {
@@ -63,9 +77,10 @@ func (e *scriptEngine) configure() {
 	for _, script := range e.scripts() {
 		wanted[script.ID] = script
 	}
-	for id, stop := range e.timers {
-		if script, ok := wanted[id]; !ok || !script.Enabled || script.Trigger.Type != "interval" {
-			close(stop)
+	for id, entry := range e.timers {
+		script, ok := wanted[id]
+		if !ok || !script.Enabled || script.Trigger.Type != "interval" || script.Trigger.IntervalMs <= 0 || entry.intervalMs != effectiveScriptIntervalMs(script.Trigger.IntervalMs) {
+			close(entry.stop)
 			delete(e.timers, id)
 		}
 	}
@@ -73,15 +88,13 @@ func (e *scriptEngine) configure() {
 		if !script.Enabled || script.Trigger.Type != "interval" || script.Trigger.IntervalMs <= 0 {
 			continue
 		}
+		effMs := effectiveScriptIntervalMs(script.Trigger.IntervalMs)
 		if _, exists := e.timers[id]; exists {
 			continue
 		}
 		stop := make(chan struct{})
-		e.timers[id] = stop
-		interval := time.Duration(script.Trigger.IntervalMs) * time.Millisecond
-		if interval < 500*time.Millisecond {
-			interval = 500 * time.Millisecond
-		}
+		e.timers[id] = scriptTimer{stop: stop, intervalMs: effMs}
+		interval := time.Duration(effMs) * time.Millisecond
 		go func(scriptID string, stop <-chan struct{}, interval time.Duration) {
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
@@ -99,8 +112,8 @@ func (e *scriptEngine) configure() {
 
 func (e *scriptEngine) stop() {
 	e.mu.Lock()
-	for id, stop := range e.timers {
-		close(stop)
+	for id, entry := range e.timers {
+		close(entry.stop)
 		delete(e.timers, id)
 	}
 	e.mu.Unlock()
@@ -322,13 +335,75 @@ func scriptWorkerEnv() []string {
 	return append(env, "GATEWAY_GO_SCRIPT_WORKER=1")
 }
 
+var (
+	scriptLiteralRefRe = regexp.MustCompile(`\b(?:Read|Write)\s*\(\s*(?:'([^']+)'|"([^"]+)")`)
+	scriptDynamicRefRe = regexp.MustCompile(`\b(?:Read|Write)\s*\(\s*[^'"\s\)]`)
+)
+
+// extractScriptTagRefs 静态提取脚本中 Read/Write 引用的位号键；若存在变量/表达式动态传参则标记 dynamic=true。
+func extractScriptTagRefs(code string, triggerTagID string) (map[string]struct{}, bool) {
+	refs := map[string]struct{}{}
+	if triggerTagID != "" {
+		refs[triggerTagID] = struct{}{}
+	}
+	for _, m := range scriptLiteralRefRe.FindAllStringSubmatch(code, -1) {
+		if m[1] != "" {
+			refs[m[1]] = struct{}{}
+		} else if m[2] != "" {
+			refs[m[2]] = struct{}{}
+		}
+	}
+	return refs, scriptDynamicRefRe.MatchString(code)
+}
+
+// selectScriptTags 在大规模点表（>100 位号）且脚本只使用静态位号字面量时，仅传入被引用位号，突破 256 KiB 负载上限。
+func selectScriptTags(allTags []domain.Tag, channels []domain.Channel, code, triggerTagID string) ([]domain.Tag, map[string]string) {
+	chName := make(map[string]string, len(channels))
+	for _, ch := range channels {
+		chName[ch.ID] = ch.Name
+	}
+	refs, dynamic := extractScriptTagRefs(code, triggerTagID)
+	if dynamic || len(allTags) <= 100 {
+		return allTags, chName
+	}
+	filtered := make([]domain.Tag, 0, len(refs))
+	for _, tag := range allTags {
+		_, byID := refs[tag.ID]
+		_, byName := refs[tag.Name]
+		qualified := ""
+		if name := chName[tag.ChannelID]; name != "" {
+			qualified = name + "." + tag.Name
+		}
+		_, byQualified := refs[qualified]
+		if byID || byName || byQualified {
+			filtered = append(filtered, tag)
+		}
+	}
+	return filtered, chName
+}
+
 func (e *scriptEngine) runIsolated(id string, script gatewayScript) (map[string]any, error) {
+	cfg := e.host.cfg()
+	selectedTags, chNames := selectScriptTags(cfg.Tags, cfg.Channels, script.Code, script.Trigger.TagID)
 	values := map[string]any{}
 	tags := map[string]string{}
-	for _, tag := range e.host.cfg().Tags {
+	for _, tag := range selectedTags {
 		tags[tag.ID], tags[tag.Name] = tag.ID, tag.ID
+		qualified := ""
+		if name := chNames[tag.ChannelID]; name != "" && !strings.Contains(tag.Name, ".") {
+			qualified = name + "." + tag.Name
+			if _, exists := tags[qualified]; !exists {
+				tags[qualified] = tag.ID
+			}
+		}
 		if sample, ok := e.host.acquisition().SnapshotByID(tag.ID); ok {
-			values[tag.ID], values[tag.Name] = wireValue(sample.Value), wireValue(sample.Value)
+			v := wireValue(sample.Value)
+			values[tag.ID], values[tag.Name] = v, v
+			if qualified != "" {
+				if _, exists := values[qualified]; !exists {
+					values[qualified] = v
+				}
+			}
 		}
 	}
 	request, err := json.Marshal(scriptworker.Request{Code: script.Code, Values: values, Tags: tags})
@@ -341,16 +416,19 @@ func (e *scriptEngine) runIsolated(id string, script gatewayScript) (map[string]
 	if err != nil {
 		return nil, err
 	}
+	started := time.Now()
 	command := exec.CommandContext(ctx, executable)
 	command.Env = scriptWorkerEnv()
 	command.Stdin = strings.NewReader(string(request))
 	output, err := command.Output()
-	duration := time.Now()
+	elapsedMs := time.Since(started).Milliseconds()
 	var response scriptworker.Response
 	if decodeErr := json.Unmarshal(output, &response); decodeErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), "script memory limit exceeded") {
 			response.Error = "script memory limit exceeded"
+		} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			response.Error = "script timeout"
 		} else if err != nil {
 			response.Error = err.Error()
 		} else {
@@ -363,12 +441,16 @@ func (e *scriptEngine) runIsolated(id string, script gatewayScript) (map[string]
 		response.Writes = nil
 	}
 	for _, write := range response.Writes {
-		if writeErr := e.host.acquisition().Write(context.Background(), write.TagID, decodeAnyValue(write.Value)); writeErr != nil {
+		writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		writeErr := e.host.acquisition().Write(writeCtx, write.TagID, decodeAnyValue(write.Value))
+		cancel()
+		e.host.recordScriptWrite(script.Name, write.TagID, write.Value, writeErr)
+		if writeErr != nil {
 			response.Outputs = append(response.Outputs, "Write failed: "+writeErr.Error())
 		}
 	}
 	if response.DurationMs == 0 {
-		response.DurationMs = time.Since(duration).Milliseconds()
+		response.DurationMs = elapsedMs
 	}
 	e.mu.Lock()
 	e.outputs[id] = append(e.outputs[id], response.Outputs...)

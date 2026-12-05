@@ -36,9 +36,9 @@ func TestCrossSiteWriteIsRejected(t *testing.T) {
 		{"null origin", "null", "application/json", http.StatusForbidden},
 		{"simple request text/plain", "", "text/plain", http.StatusUnsupportedMediaType},
 		{"form post", "", "application/x-www-form-urlencoded", http.StatusUnsupportedMediaType},
-		{"allowlisted origin", "http://console.example", "application/json", http.StatusOK},
-		{"same origin", httpServer.URL, "application/json; charset=utf-8", http.StatusOK},
-		{"non-browser client", "", "application/json", http.StatusOK},
+		{"allowlisted origin", "http://console.example", "application/json", http.StatusNotFound},
+		{"same origin", httpServer.URL, "application/json; charset=utf-8", http.StatusNotFound},
+		{"non-browser client", "", "application/json", http.StatusNotFound},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -3,32 +3,56 @@ package acquisition
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
-var cipTypes = map[string]uint16{"Bool": 0xC1, "Int16": 0xC3, "UInt16": 0xC3, "Int32": 0xC4, "Float": 0xCA}
+// Standard CIP elementary type codes: BOOL=0xC1, INT=0xC3, DINT=0xC4, UINT=0xC7, REAL=0xCA
+var cipTypes = map[string]uint16{"Bool": 0xC1, "Int16": 0xC3, "UInt16": 0xC7, "Int32": 0xC4, "Float": 0xCA}
+
+type cipStatusError struct {
+	status byte
+}
+
+func (e *cipStatusError) Error() string {
+	return fmt.Sprintf("CIP response status 0x%02x", e.status)
+}
 
 type enipDriver struct {
-	channel   Channel
-	tags      []Tag
-	publish   func(Sample)
-	setStatus func(ChannelStatus)
-	mu        sync.Mutex
-	conn      net.Conn
-	session   uint32
-	cancel    context.CancelFunc
-	done      chan struct{}
-	sequence  uint32
+	channel           Channel
+	tags              []Tag
+	publish           func(Sample)
+	setStatus         func(ChannelStatus)
+	legacyUnconnected bool
+	mu                sync.Mutex
+	conn              net.Conn
+	session           uint32
+	cancel            context.CancelFunc
+	done              chan struct{}
+	sequence          uint32
 }
 
 func newEnipDriver(channel Channel, tags []Tag, publish func(Sample), setStatus func(ChannelStatus)) Driver {
-	return &enipDriver{channel: channel, tags: tags, publish: publish, setStatus: setStatus}
+	legacy := false
+	if channel.Params != nil {
+		if v, ok := channel.Params["legacyUnconnected"].(bool); ok {
+			legacy = v
+		}
+	}
+	return &enipDriver{
+		channel:           channel,
+		tags:              tags,
+		publish:           publish,
+		setStatus:         setStatus,
+		legacyUnconnected: legacy,
+	}
 }
 
 func (d *enipDriver) Start(parent context.Context) error {
@@ -41,7 +65,11 @@ func (d *enipDriver) Start(parent context.Context) error {
 	d.cancel = cancel
 	d.done = make(chan struct{})
 	d.mu.Unlock()
-	go d.loop(ctx, d.done)
+	go func() {
+		defer close(d.done)
+		runPollLoop(ctx, d.channel, 200*time.Millisecond, d.tags, d.Read, d.publish, d.setStatus)
+		d.setStatus(ChannelStatus{ID: d.channel.ID, State: "disabled", Detail: "stopped"})
+	}()
 	return nil
 }
 
@@ -65,13 +93,34 @@ func (d *enipDriver) Stop(ctx context.Context) error {
 
 func (d *enipDriver) Read(ctx context.Context, tags []Tag) ([]Sample, error) {
 	result := make([]Sample, 0, len(tags))
+	var firstErr error
+	good := 0
 	for _, tag := range tags {
 		value, err := d.readTag(ctx, tag)
-		if err != nil {
-			return nil, err
-		}
 		now := time.Now().UnixMilli()
+		if err != nil {
+			var cipErr *cipStatusError
+			if errors.As(err, &cipErr) {
+				result = append(result, Sample{TagID: tag.ID, Quality: QualityBad, SampledAt: now, ReceivedAt: now})
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if good == 0 && len(result) == 0 {
+				return nil, err
+			}
+			result = append(result, Sample{TagID: tag.ID, Quality: QualityBad, SampledAt: now, ReceivedAt: now})
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		good++
 		result = append(result, Sample{TagID: tag.ID, Value: value, Quality: QualityGood, SampledAt: now, ReceivedAt: now})
+	}
+	if len(tags) > 0 && good == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	return result, nil
 }
@@ -86,25 +135,33 @@ func (d *enipDriver) Write(ctx context.Context, tag Tag, value Value) error {
 		return err
 	}
 	ioi := cipSymbolicPath(tag.Address)
-	embedded := make([]byte, 0, 6+len(ioi)+len(data))
+	embedded := make([]byte, 0, 8+len(ioi)+len(data))
 	embedded = append(embedded, 0x4D, byte(len(ioi)/2))
 	embedded = append(embedded, ioi...)
 	typeBytes := make([]byte, 2)
 	binary.LittleEndian.PutUint16(typeBytes, typeCode)
 	embedded = append(embedded, typeBytes...)
+	if !d.legacyUnconnected {
+		// Standard CIP Write Tag (0x4D) includes 2-byte Element Count = 1 before data.
+		embedded = append(embedded, 0x01, 0x00)
+	}
 	embedded = append(embedded, data...)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if err := d.ensureSessionLocked(ctx); err != nil {
 		return err
 	}
-	response, err := d.roundTripLocked(ctx, enipUnconnected(d.session, embedded, d.slot()))
+	frame := enipUnconnectedWithMode(d.session, embedded, d.slot(), d.legacyUnconnected)
+	response, err := d.roundTripLocked(ctx, frame)
 	if err != nil {
 		d.closeLocked()
 		return err
 	}
 	if err := parseCIPResponseStatus(response); err != nil {
-		d.closeLocked()
+		var cipErr *cipStatusError
+		if !errors.As(err, &cipErr) {
+			d.closeLocked()
+		}
 		return err
 	}
 	return nil
@@ -112,59 +169,40 @@ func (d *enipDriver) Write(ctx context.Context, tag Tag, value Value) error {
 
 func (d *enipDriver) Test(ctx context.Context, tags []Tag) error {
 	if len(tags) == 0 {
-		return fmt.Errorf("EtherNet/IP test requires at least one tag")
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.ensureSessionLocked(ctx)
 	}
 	_, err := d.readTag(ctx, tags[0])
 	return err
 }
 
-func (d *enipDriver) loop(ctx context.Context, done chan struct{}) {
-	defer close(done)
-	interval := time.Duration(d.channel.PollIntervalMs) * time.Millisecond
-	if interval < 200*time.Millisecond {
-		interval = 200 * time.Millisecond
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "disabled", Detail: "stopped"})
-			return
-		default:
-		}
-		started := time.Now()
-		if samples, err := d.Read(ctx, d.tags); err != nil {
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "offline", Detail: err.Error()})
-		} else {
-			for _, sample := range samples {
-				d.publish(sample)
-			}
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "online", Detail: fmt.Sprintf("OK %dms", time.Since(started).Milliseconds())})
-		}
-		select {
-		case <-ctx.Done():
-		case <-ticker.C:
-		}
-	}
-}
-
 func (d *enipDriver) readTag(ctx context.Context, tag Tag) (Value, error) {
 	ioi := cipSymbolicPath(tag.Address)
-	embedded := append([]byte{0x4C, byte(len(ioi) / 2)}, ioi...)
+	embedded := make([]byte, 0, 4+len(ioi))
+	embedded = append(embedded, 0x4C, byte(len(ioi)/2))
+	embedded = append(embedded, ioi...)
+	if !d.legacyUnconnected {
+		// Standard CIP Read Tag (0x4C) includes 2-byte Element Count = 1.
+		embedded = append(embedded, 0x01, 0x00)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if err := d.ensureSessionLocked(ctx); err != nil {
 		return Value{}, err
 	}
-	response, err := d.roundTripLocked(ctx, enipUnconnected(d.session, embedded, d.slot()))
+	frame := enipUnconnectedWithMode(d.session, embedded, d.slot(), d.legacyUnconnected)
+	response, err := d.roundTripLocked(ctx, frame)
 	if err != nil {
 		d.closeLocked()
 		return Value{}, err
 	}
 	data, typeCode, err := parseCIPReadResponse(response)
 	if err != nil {
-		d.closeLocked()
+		var cipErr *cipStatusError
+		if !errors.As(err, &cipErr) {
+			d.closeLocked()
+		}
 		return Value{}, err
 	}
 	return decodeCIPValue(data, typeCode, tag.DataType)
@@ -250,9 +288,6 @@ func (d *enipDriver) slot() byte {
 	if value, ok := d.channel.Params["slot"].(int); ok && value >= 0 && value <= 255 {
 		return byte(value)
 	}
-	// Keep the implicit route aligned with the Node driver and the
-	// ProtoForge ControlLogix endpoint. An explicit channel parameter still
-	// overrides this default for real devices with a different chassis slot.
 	return 1
 }
 
@@ -264,28 +299,90 @@ func enipEncap(command uint16, session uint32, body []byte) []byte {
 	return append(header, body...)
 }
 
+// cipSymbolicPath encodes Logix symbolic paths including struct members (A.B)
+// and array element indices (Arr[3], A.B[12]).
 func cipSymbolicPath(name string) []byte {
-	bytes := []byte(name)
-	path := append([]byte{0x91, byte(len(bytes))}, bytes...)
-	if len(bytes)%2 != 0 {
-		path = append(path, 0)
+	var path []byte
+	for _, segment := range strings.Split(strings.TrimSpace(name), ".") {
+		if segment == "" {
+			continue
+		}
+		symbol := segment
+		var indices []uint32
+		if bracket := strings.IndexByte(segment, '['); bracket >= 0 {
+			symbol = segment[:bracket]
+			rest := segment[bracket:]
+			for len(rest) > 0 && rest[0] == '[' {
+				end := strings.IndexByte(rest, ']')
+				if end < 0 {
+					break
+				}
+				if idx, err := strconv.ParseUint(strings.TrimSpace(rest[1:end]), 10, 32); err == nil {
+					indices = append(indices, uint32(idx))
+				}
+				rest = rest[end+1:]
+			}
+		}
+		if symbol != "" {
+			b := []byte(symbol)
+			path = append(path, 0x91, byte(len(b)))
+			path = append(path, b...)
+			if len(b)%2 != 0 {
+				path = append(path, 0)
+			}
+		}
+		for _, idx := range indices {
+			if idx <= 0xFF {
+				path = append(path, 0x28, byte(idx))
+			} else {
+				buf := make([]byte, 4)
+				buf[0], buf[1] = 0x29, 0x00
+				binary.LittleEndian.PutUint16(buf[2:4], uint16(idx))
+				path = append(path, buf...)
+			}
+		}
 	}
 	return path
 }
 
 func enipUnconnected(session uint32, embedded []byte, slot byte) []byte {
-	route := []byte{0x01, 0x00, 0x20, 0x02, 0x24, slot}
-	// The simulator and common UCMM devices expect the embedded CIP service
-	// directly here; do not wrap an already formed 0x4C/0x4D Tag service.
-	rr := append([]byte{}, embedded...)
-	rr = append(rr, route...)
-	if len(rr)%2 != 0 {
-		rr = append(rr, 0)
+	return enipUnconnectedWithMode(session, embedded, slot, false)
+}
+
+func enipUnconnectedWithMode(session uint32, embedded []byte, slot byte, legacy bool) []byte {
+	var rr []byte
+	if legacy {
+		route := []byte{0x01, 0x00, 0x20, 0x02, 0x24, slot}
+		rr = append([]byte{}, embedded...)
+		rr = append(rr, route...)
+		if len(rr)%2 != 0 {
+			rr = append(rr, 0)
+		}
+	} else {
+		// Standard CIP Connection Manager Unconnected Send (0x52) to Class 0x06 Instance 0x01
+		// Routing via Backplane (port 1) to controller slot.
+		rr = make([]byte, 0, 14+len(embedded))
+		rr = append(rr,
+			0x52,       // Unconnected Send service
+			0x02,       // Request path size (2 words)
+			0x20, 0x06, // Class 0x06 (Connection Manager)
+			0x24, 0x01, // Instance 0x01
+			0x0A, 0xF0, // Priority/tick_time + timeout_ticks (~2.5s)
+			byte(len(embedded)), byte(len(embedded)>>8),
+		)
+		rr = append(rr, embedded...)
+		if len(embedded)%2 != 0 {
+			rr = append(rr, 0x00)
+		}
+		// Route path: 1 word, backplane port 1, target chassis slot
+		rr = append(rr, 0x01, 0x00, 0x01, slot)
 	}
 	body := make([]byte, 6)
 	items := []byte{0x02, 0x00}
-	addrItem := []byte{0xA1, 0x00, 0x04, 0x00, 0, 0, 0, 0}
-	// SendRRData requests carry the CIP payload in an Unconnected Data item.
+	addrItem := []byte{0x00, 0x00, 0x00, 0x00} // Null Address Item (standard for SendRRData)
+	if legacy {
+		addrItem = []byte{0xA1, 0x00, 0x04, 0x00, 0, 0, 0, 0}
+	}
 	dataItem := []byte{0xB2, 0x00, byte(len(rr)), byte(len(rr) >> 8)}
 	body = append(body, items...)
 	body = append(body, addrItem...)
@@ -301,6 +398,12 @@ func parseCIPReadResponse(frame []byte) ([]byte, uint16, error) {
 	}
 	if len(rr) < 7 {
 		return nil, 0, io.ErrUnexpectedEOF
+	}
+	// Standard Logix 0xCC reply: [0xCC, 0x00, status, extSize, typeLo, typeHi, value...]
+	// Legacy simulator reply:    [0xCC, 0x00, status, extSize, typeByte, lenLo, lenHi, value...]
+	if rr[5] == 0x00 {
+		typeCode := binary.LittleEndian.Uint16(rr[4:6])
+		return rr[6:], typeCode, nil
 	}
 	typeCode := uint16(rr[4])
 	size := int(binary.LittleEndian.Uint16(rr[5:7]))
@@ -322,7 +425,7 @@ func parseCIPResponseStatus(frame []byte) error {
 		return io.ErrUnexpectedEOF
 	}
 	if rr[2] != 0 {
-		return fmt.Errorf("CIP response status 0x%02x", rr[2])
+		return &cipStatusError{status: rr[2]}
 	}
 	return nil
 }
@@ -351,13 +454,12 @@ func extractCIPResponseData(frame []byte) ([]byte, error) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	rr := frame[p : p+dataLength]
-	if len(rr) < 4 || (rr[0] != 0xCC && rr[0] != 0xCD) || rr[1] != 0 || rr[2] != 0 || rr[3] != 0 {
-		return nil, fmt.Errorf("CIP response status 0x%02x", func() byte {
-			if len(rr) > 2 {
-				return rr[2]
-			}
-			return 0xFF
-		}())
+	if len(rr) < 4 || (rr[0] != 0xCC && rr[0] != 0xCD) || rr[1] != 0 || rr[2] != 0 {
+		status := byte(0xFF)
+		if len(rr) > 2 {
+			status = rr[2]
+		}
+		return nil, &cipStatusError{status: status}
 	}
 	return rr, nil
 }
@@ -413,10 +515,10 @@ func decodeCIPValue(data []byte, typeCode uint16, dataType string) (Value, error
 	if len(data) < 2 {
 		return Value{}, io.ErrUnexpectedEOF
 	}
-	if dataType == "UInt16" {
+	if dataType == "UInt16" || typeCode == 0xC7 {
 		return NumberValue(float64(binary.LittleEndian.Uint16(data))), nil
 	}
-	if dataType == "Int32" {
+	if dataType == "Int32" || typeCode == 0xC4 {
 		if len(data) < 4 {
 			return Value{}, io.ErrUnexpectedEOF
 		}

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"math"
 	"net/http"
@@ -20,11 +21,13 @@ import (
 )
 
 type Config struct {
+	SinkID     string
 	URL        string
 	User       string
 	Password   string
 	Database   string
 	SuperTable string
+	KeepDays   int
 	// State/StateDB 非空时队列持久化到 SQLite（G2）；为空时只在内存中排队（测试或未启用存储）。
 	// QueueFile/AlarmQueueFile 仅用于首次启动时导入旧 JSON 队列，导入后原文件改名为 .migrated。
 	State          *db.Batch
@@ -45,13 +48,19 @@ type Status struct {
 }
 
 type QueryTag struct {
-	ID   string
-	Name string
+	ID        string
+	Name      string
+	ChannelID string
 }
 
 type HistoryPoint struct {
-	TS    int64
-	Value float64
+	TS      int64
+	Value   float64
+	Min     float64
+	Max     float64
+	Count   int
+	Quality string
+	StrVal  string
 }
 
 type queuedAlarm struct {
@@ -80,6 +89,8 @@ type point struct {
 	Channel   string  `json:"channel"`
 	DataType  string  `json:"dataType"`
 	Value     float64 `json:"value"`
+	Quality   int     `json:"quality"`
+	StrVal    string  `json:"strVal,omitempty"`
 	Timestamp int64   `json:"ts"`
 }
 
@@ -92,16 +103,19 @@ type Writer struct {
 	nextAlarm  int64
 	status     Status
 	client     *http.Client
-	// schemaReady 表示本进程已成功建过库表。全新部署时库不存在，原先只有队列非空、
-	// 或在控制台点"创建数据库"才会建库，空网关一直显示 offline（2026-11-09 compose 实启发现）。
+	// schemaReady 表示本进程已成功建过库表。
 	schemaReady bool
 }
 
 // Keep recovery writes below TDengine/taosAdapter SQL size limits. The queue
 // itself remains durable; only the in-flight statement is bounded.
 const maxInsertPoints = 500
+const maxQueryPoints = 20000
 
 func New(cfg Config) *Writer {
+	if cfg.SinkID == "" {
+		cfg.SinkID = "default"
+	}
 	if cfg.MaxQueue <= 0 {
 		cfg.MaxQueue = 100000
 	}
@@ -112,6 +126,14 @@ func New(cfg Config) *Writer {
 	}
 	w.loadQueue()
 	return w
+}
+
+// ConfigCopy 返回当前配置副本（内部用于向 Manager 兼容迁移）。
+func (w *Writer) ConfigCopy() Config {
+	if w == nil {
+		return Config{}
+	}
+	return w.cfg
 }
 
 func (w *Writer) Status() Status {
@@ -151,14 +173,12 @@ func (w *Writer) WriteAlarmEvent(ctx context.Context, event AlarmEvent) error {
 	if !w.Enabled() {
 		return fmt.Errorf("TDENGINE_URL is not configured")
 	}
-	db := safeIdentifier(w.cfg.Database)
-	// Keep the alarm table compatible with the Node gateway schema. The shared
-	// table uses status/val and conservative VARCHAR widths across both writers.
-	create := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s.alarm_events (ts TIMESTAMP, event_id VARCHAR(64), rule_id VARCHAR(64), tag_id VARCHAR(32), tag_name VARCHAR(128), channel VARCHAR(64), status VARCHAR(8), kind VARCHAR(8), threshold DOUBLE, val DOUBLE, message VARCHAR(200))", db)
+	dbName := safeIdentifier(w.cfg.Database)
+	create := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s.alarm_events (ts TIMESTAMP, event_id VARCHAR(64), rule_id VARCHAR(64), tag_id VARCHAR(32), tag_name VARCHAR(128), channel VARCHAR(64), status VARCHAR(8), kind VARCHAR(8), threshold DOUBLE, val DOUBLE, message VARCHAR(200))", dbName)
 	if err := w.query(ctx, create); err != nil {
 		return err
 	}
-	insert := fmt.Sprintf("INSERT INTO %s.alarm_events VALUES (%d,'%s','%s','%s','%s','%s','%s','%s',%f,%f,'%s')", db, event.Timestamp, escN(event.ID, 64), escN(event.RuleID, 64), escN(event.TagID, 32), escN(event.TagName, 128), escN(event.Channel, 64), escN(event.State, 8), escN(event.Kind, 8), event.Threshold, event.Value, escN(event.Message, 200))
+	insert := fmt.Sprintf("INSERT INTO %s.alarm_events VALUES (%d,'%s','%s','%s','%s','%s','%s','%s',%f,%f,'%s')", dbName, event.Timestamp, escN(event.ID, 64), escN(event.RuleID, 64), escN(event.TagID, 32), escN(event.TagName, 128), escN(event.Channel, 64), escN(event.State, 8), escN(event.Kind, 8), event.Threshold, event.Value, escN(event.Message, 200))
 	return w.query(ctx, insert)
 }
 
@@ -176,18 +196,22 @@ func (w *Writer) EnqueueAlarmEvent(event AlarmEvent) {
 	w.nextAlarm++
 	w.alarmQueue = append(w.alarmQueue, queuedAlarm{id: w.nextAlarm, event: event})
 	if payload, err := json.Marshal(event); err == nil {
-		w.cfg.State.Exec(`INSERT INTO outbox_alarms(id, payload) VALUES (?, ?)`, w.nextAlarm, string(payload))
+		w.cfg.State.Exec(`INSERT INTO outbox_alarms(id, sink_id, payload) VALUES (?, ?, ?)`, w.nextAlarm, w.cfg.SinkID, string(payload))
 	}
 	w.mu.Unlock()
 }
 
-func (w *Writer) QueryHistory(ctx context.Context, tags []QueryTag, start, end int64) (map[string][]HistoryPoint, error) {
+// QueryHistory reads tag history from TDengine v2 subtables named by stable tag.ID.
+// When intervalSec > 0, TDengine server-side INTERVAL downsampling (AVG/MIN/MAX/COUNT) is used.
+// Missing child tables are tolerated gracefully and returned as empty series.
+func (w *Writer) QueryHistory(ctx context.Context, tags []QueryTag, start, end int64, intervalSec int) (map[string][]HistoryPoint, error) {
 	result := make(map[string][]HistoryPoint, len(tags))
 	if !w.Enabled() {
 		return result, fmt.Errorf("TDENGINE_URL is not configured")
 	}
+	dbName := safeIdentifier(w.cfg.Database)
 	for _, tag := range tags {
-		if tag.ID == "" || tag.Name == "" {
+		if tag.ID == "" {
 			continue
 		}
 		where := ""
@@ -202,20 +226,76 @@ func (w *Writer) QueryHistory(ctx context.Context, tags []QueryTag, start, end i
 			}
 			where += fmt.Sprintf("ts <= %d", end)
 		}
-		sql := fmt.Sprintf("SELECT ts,val FROM %s.%s%s ORDER BY ts", safeIdentifier(w.cfg.Database), "tb_"+hashName(tag.Name), where)
+		child := ChildTableName(tag.ID)
+		var sql string
+		if intervalSec > 0 {
+			sql = fmt.Sprintf("SELECT _wstart, AVG(val), MIN(val), MAX(val), COUNT(val) FROM %s.%s%s INTERVAL(%ds) FILL(NONE) LIMIT %d",
+				dbName, child, where, intervalSec, maxQueryPoints)
+		} else {
+			sql = fmt.Sprintf("SELECT ts, val, quality, str_val FROM %s.%s%s ORDER BY ts LIMIT %d",
+				dbName, child, where, maxQueryPoints)
+		}
 		rows, err := w.queryRows(ctx, sql)
 		if err != nil {
+			if isTableNotExistErr(err) {
+				result[tag.ID] = nil
+				continue
+			}
 			return nil, err
 		}
 		for _, row := range rows {
+			if intervalSec > 0 {
+				if len(row) < 5 {
+					continue
+				}
+				ts, okTS := numberInt64(row[0])
+				avg, okAvg := numberFloat64(row[1])
+				minVal, okMin := numberFloat64(row[2])
+				maxVal, okMax := numberFloat64(row[3])
+				cnt, _ := numberInt64(row[4])
+				if okTS && okAvg {
+					if !okMin {
+						minVal = avg
+					}
+					if !okMax {
+						maxVal = avg
+					}
+					if cnt <= 0 {
+						cnt = 1
+					}
+					result[tag.ID] = append(result[tag.ID], HistoryPoint{
+						TS: ts, Value: avg, Min: minVal, Max: maxVal, Count: int(cnt),
+					})
+				}
+				continue
+			}
 			if len(row) < 2 {
 				continue
 			}
 			ts, okTS := numberInt64(row[0])
-			value, okValue := numberFloat64(row[1])
-			if okTS && okValue {
-				result[tag.ID] = append(result[tag.ID], HistoryPoint{TS: ts, Value: value})
+			if !okTS {
+				continue
 			}
+			value, okValue := numberFloat64(row[1])
+			qCode := 0
+			if len(row) >= 3 {
+				if q, ok := numberInt64(row[2]); ok {
+					qCode = int(q)
+				}
+			}
+			strVal := ""
+			if len(row) >= 4 {
+				if s, ok := row[3].(string); ok {
+					strVal = s
+				}
+			}
+			if !okValue && strVal == "" {
+				continue
+			}
+			result[tag.ID] = append(result[tag.ID], HistoryPoint{
+				TS: ts, Value: value, Min: value, Max: value, Count: 1,
+				Quality: qualityName(qCode), StrVal: strVal,
+			})
 		}
 	}
 	return result, nil
@@ -225,31 +305,47 @@ func (w *Writer) Enqueue(tag acquisition.Tag, sample acquisition.Sample) {
 	if w.cfg.URL == "" {
 		return
 	}
-	if sample.Value.Number == nil && sample.Value.Bool == nil {
+	if sample.Value.Number == nil && sample.Value.Bool == nil && sample.Value.String == nil {
 		return
 	}
 	value := 0.0
+	strVal := ""
 	if sample.Value.Number != nil {
 		value = *sample.Value.Number
 		if math.IsNaN(value) || math.IsInf(value, 0) {
 			return
 		}
-	} else if *sample.Value.Bool {
-		value = 1
+	} else if sample.Value.Bool != nil {
+		if *sample.Value.Bool {
+			value = 1
+		}
+	} else if sample.Value.String != nil {
+		strVal = *sample.Value.String
 	}
+	q := qualityCode(sample.Quality)
 	w.mu.Lock()
 	if len(w.queue) >= w.cfg.MaxQueue {
-		w.cfg.State.Exec(`DELETE FROM outbox_points WHERE id = ?`, w.queue[0].id)
+		w.cfg.State.Exec(`DELETE FROM outbox_points WHERE sink_id = ? AND id = ?`, w.cfg.SinkID, w.queue[0].id)
 		w.queue = w.queue[1:]
 		w.status.Dropped++
 		w.status.Error = "outbox overflow"
 	}
 	w.nextPoint++
-	p := point{id: w.nextPoint, TagID: tag.ID, TagName: tag.Name, Channel: tag.ChannelID, DataType: tag.DataType, Value: value, Timestamp: sample.SampledAt}
+	p := point{
+		id:        w.nextPoint,
+		TagID:     tag.ID,
+		TagName:   tag.Name,
+		Channel:   tag.ChannelID,
+		DataType:  tag.DataType,
+		Value:     value,
+		Quality:   q,
+		StrVal:    strVal,
+		Timestamp: sample.SampledAt,
+	}
 	w.queue = append(w.queue, p)
-	// 每个样本追加一行，O(1)；原实现每个样本重写整个队列文件（C3）
-	w.cfg.State.Exec(`INSERT INTO outbox_points(id, tag_id, tag_name, channel, data_type, value, ts) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		p.id, p.TagID, p.TagName, p.Channel, p.DataType, p.Value, p.Timestamp)
+	// 每个样本追加一行，O(1)
+	w.cfg.State.Exec(`INSERT INTO outbox_points(id, sink_id, tag_id, tag_name, channel, data_type, value, quality, str_val, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.id, w.cfg.SinkID, p.TagID, p.TagName, p.Channel, p.DataType, p.Value, p.Quality, p.StrVal, p.Timestamp)
 	w.mu.Unlock()
 }
 
@@ -288,15 +384,30 @@ func (w *Writer) Flush(ctx context.Context) error {
 			return err
 		}
 	}
-	parts := make([]string, 0, len(batch))
-	for _, p := range batch {
-		child := "tb_" + hashName(p.TagName)
-		parts = append(parts, fmt.Sprintf("%s.%s USING %s.%s TAGS('%s','%s','%s') VALUES (%d,%f)", w.cfg.Database, child, w.cfg.Database, w.cfg.SuperTable, escN(p.Channel, 64), escN(p.TagName, 128), escN(p.DataType, 16), p.Timestamp, p.Value))
-	}
-	sql := "INSERT INTO " + strings.Join(parts, " ")
-	if err := w.query(ctx, sql); err != nil {
-		w.setError(err)
-		return err
+	if len(batch) > 0 {
+		dbName := safeIdentifier(w.cfg.Database)
+		stName := safeIdentifier(w.cfg.SuperTable)
+		parts := make([]string, 0, len(batch))
+		for _, p := range batch {
+			key := p.TagID
+			if key == "" {
+				key = p.TagName
+			}
+			child := ChildTableName(key)
+			valExpr := fmt.Sprintf("%f", p.Value)
+			if p.DataType == "String" && p.StrVal != "" {
+				valExpr = "NULL"
+			}
+			parts = append(parts, fmt.Sprintf("%s.%s USING %s.%s TAGS('%s','%s','%s','%s') VALUES (%d,%s,%d,'%s')",
+				dbName, child, dbName, stName,
+				escN(p.Channel, 64), escN(p.TagID, 64), escN(p.TagName, 128), escN(p.DataType, 16),
+				p.Timestamp, valExpr, p.Quality, escN(p.StrVal, 256)))
+		}
+		sql := "INSERT INTO " + strings.Join(parts, " ")
+		if err := w.query(ctx, sql); err != nil {
+			w.setError(err)
+			return err
+		}
 	}
 	w.mu.Lock()
 	// 发送期间队首可能因溢出被丢弃，按 id 移除已发送的条目，而不是按位置
@@ -305,14 +416,14 @@ func (w *Writer) Flush(ctx context.Context) error {
 		for len(w.alarmQueue) > 0 && w.alarmQueue[0].id <= last {
 			w.alarmQueue = w.alarmQueue[1:]
 		}
-		w.cfg.State.Exec(`DELETE FROM outbox_alarms WHERE id <= ?`, last)
+		w.cfg.State.Exec(`DELETE FROM outbox_alarms WHERE sink_id = ? AND id <= ?`, w.cfg.SinkID, last)
 	}
 	if len(batch) > 0 {
 		last := batch[len(batch)-1].id
 		for len(w.queue) > 0 && w.queue[0].id <= last {
 			w.queue = w.queue[1:]
 		}
-		w.cfg.State.Exec(`DELETE FROM outbox_points WHERE id <= ?`, last)
+		w.cfg.State.Exec(`DELETE FROM outbox_points WHERE sink_id = ? AND id <= ?`, w.cfg.SinkID, last)
 	}
 	w.status.State, w.status.Error = "online", ""
 	w.status.Written += len(batch)
@@ -321,11 +432,54 @@ func (w *Writer) Flush(ctx context.Context) error {
 }
 
 func (w *Writer) ensureSchema(ctx context.Context) error {
-	if err := w.query(ctx, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s", w.cfg.Database)); err != nil {
+	dbName := safeIdentifier(w.cfg.Database)
+	stName := safeIdentifier(w.cfg.SuperTable)
+	if err := w.query(ctx, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s", dbName)); err != nil {
 		return err
 	}
-	sql := fmt.Sprintf("CREATE STABLE IF NOT EXISTS %s.%s (ts TIMESTAMP, val DOUBLE) TAGS (channel VARCHAR(64), tag_name VARCHAR(128), data_type VARCHAR(16))", safeIdentifier(w.cfg.Database), safeIdentifier(w.cfg.SuperTable))
+	sql := fmt.Sprintf("CREATE STABLE IF NOT EXISTS %s.%s (ts TIMESTAMP, val DOUBLE, quality TINYINT, str_val NCHAR(256)) TAGS (channel VARCHAR(64), tag_id VARCHAR(64), tag_name VARCHAR(128), data_type VARCHAR(16))",
+		dbName, stName)
 	return w.query(ctx, sql)
+}
+
+// ChildTableName derives a rename-proof, 64-bit collision-resistant TDengine subtable name from tag.ID.
+func ChildTableName(tagID string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(tagID))
+	return fmt.Sprintf("tb_%016x", h.Sum64())
+}
+
+func qualityCode(q acquisition.Quality) int {
+	switch q {
+	case acquisition.QualityUncertain:
+		return 1
+	case acquisition.QualityBad:
+		return 2
+	default:
+		return 0
+	}
+}
+
+func qualityName(code int) string {
+	switch code {
+	case 1:
+		return string(acquisition.QualityUncertain)
+	case 2:
+		return string(acquisition.QualityBad)
+	default:
+		return string(acquisition.QualityGood)
+	}
+}
+
+func isTableNotExistErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "table does not exist") ||
+		strings.Contains(msg, "does not exist") ||
+		strings.Contains(msg, "9731") ||
+		strings.Contains(msg, "0x2603")
 }
 
 func (w *Writer) query(ctx context.Context, sql string) error {
@@ -394,8 +548,6 @@ func (w *Writer) setError(err error) {
 }
 
 // esc 把值转成可放进 TDengine 单引号字符串字面量的形式。
-// 先转义反斜杠，再转义单引号；原实现顺序相反，会把 \' 中的反斜杠替换掉，留下裸引号。
-// 控制字符替换为空格，避免换行等字符破坏 SQL。
 func esc(value string) string {
 	var b strings.Builder
 	b.Grow(len(value))
@@ -414,8 +566,7 @@ func esc(value string) string {
 	return b.String()
 }
 
-// escN 先按列宽截断再转义。TDengine 对超长 VARCHAR 直接报错，
-// 一条超长记录会让整批写入失败并卡在队首反复重试，所以写入前按字节截断（不切开 UTF-8 字符）。
+// escN 先按列宽截断再转义。
 func escN(value string, maxBytes int) string {
 	if len(value) > maxBytes {
 		cut := maxBytes
@@ -425,15 +576,6 @@ func escN(value string, maxBytes int) string {
 		value = value[:cut]
 	}
 	return esc(value)
-}
-
-func hashName(value string) string {
-	var hash uint32 = 2166136261
-	for _, char := range value {
-		hash ^= uint32(char)
-		hash *= 16777619
-	}
-	return fmt.Sprintf("%08x", hash)
 }
 
 func safeIdentifier(value string) string {

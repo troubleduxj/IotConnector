@@ -14,11 +14,23 @@ import (
 
 const (
 	iecStart     = 0x68
-	iecMSp       = 1
-	iecMMeNc     = 13
-	iecCic       = 100
+	iecMSp       = 1   // Single-point information
+	iecMDp       = 3   // Double-point information
+	iecMMeNa     = 9   // Measured value, normalized
+	iecMMeNb     = 11  // Measured value, scaled
+	iecMMeNc     = 13  // Measured value, short float
+	iecCSingle   = 45  // Single command (C_SC_NA_1)
+	iecCScaled   = 49  // Set-point command, scaled (C_SE_NB_1)
+	iecCFloat    = 50  // Set-point command, short float (C_SE_NC_1)
+	iecCic       = 100 // Interrogation command
 	iecCotAct    = 6
 	iecCotInterr = 20
+
+	iecStartDTAct = 0x07
+	iecStartDTCon = 0x0B
+	iecTestFRAct  = 0x43
+	iecTestFRCon  = 0x83
+	iecSeqMask    = 0x7FFF
 )
 
 type iecPoint struct {
@@ -43,17 +55,18 @@ type iec104Driver struct {
 	publish   func(Sample)
 	setStatus func(ChannelStatus)
 
-	mu      sync.RWMutex
-	conn    net.Conn
-	latest  map[string]Value
-	sendSeq uint16
-	recvSeq uint16
-	cancel  context.CancelFunc
-	done    chan struct{}
+	mu       sync.RWMutex
+	writeMu  sync.Mutex
+	conn     net.Conn
+	latest   map[string]Sample
+	sendSeq  uint16
+	recvSeq  uint16
+	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 func newIEC104Driver(channel Channel, tags []Tag, publish func(Sample), setStatus func(ChannelStatus)) Driver {
-	return &iec104Driver{channel: channel, tags: tags, publish: publish, setStatus: setStatus, latest: make(map[string]Value)}
+	return &iec104Driver{channel: channel, tags: tags, publish: publish, setStatus: setStatus, latest: make(map[string]Sample)}
 }
 
 func (d *iec104Driver) Start(parent context.Context) error {
@@ -93,9 +106,9 @@ func (d *iec104Driver) Stop(ctx context.Context) error {
 
 func (d *iec104Driver) Read(ctx context.Context, tags []Tag) ([]Sample, error) {
 	d.mu.RLock()
-	values := make(map[string]Value, len(d.latest))
-	for id, value := range d.latest {
-		values[id] = value
+	values := make(map[string]Sample, len(d.latest))
+	for id, sample := range d.latest {
+		values[id] = sample
 	}
 	d.mu.RUnlock()
 	if len(values) == 0 {
@@ -104,8 +117,9 @@ func (d *iec104Driver) Read(ctx context.Context, tags []Tag) ([]Sample, error) {
 	now := time.Now().UnixMilli()
 	result := make([]Sample, 0, len(tags))
 	for _, tag := range tags {
-		if value, ok := values[tag.ID]; ok {
-			result = append(result, Sample{TagID: tag.ID, Value: value, Quality: QualityGood, SampledAt: now, ReceivedAt: now})
+		if sample, ok := values[tag.ID]; ok {
+			sample.ReceivedAt = now
+			result = append(result, sample)
 		}
 	}
 	if len(result) == 0 {
@@ -114,21 +128,90 @@ func (d *iec104Driver) Read(ctx context.Context, tags []Tag) ([]Sample, error) {
 	return result, nil
 }
 
-func (d *iec104Driver) Write(context.Context, Tag, Value) error {
-	return fmt.Errorf("IEC104 write is not supported by the current migration scope")
+func (d *iec104Driver) Write(ctx context.Context, tag Tag, value Value) error {
+	ioa, err := parseIECIOA(tag.Address)
+	if err != nil {
+		return err
+	}
+	d.mu.RLock()
+	conn := d.conn
+	d.mu.RUnlock()
+	if conn == nil {
+		return fmt.Errorf("IEC104 not connected")
+	}
+	common := d.commonAddress()
+	var asdu []byte
+	switch tag.DataType {
+	case "Bool":
+		if value.Bool == nil {
+			return fmt.Errorf("IEC104 Bool write requires bool value")
+		}
+		sco := byte(0)
+		if *value.Bool {
+			sco = 1
+		}
+		asdu = []byte{iecCSingle, 1, iecCotAct, 0, byte(common), byte(common >> 8), byte(ioa), byte(ioa >> 8), byte(ioa >> 16), sco}
+	case "Int16", "UInt16":
+		if value.Number == nil {
+			return fmt.Errorf("IEC104 numeric write requires numeric value")
+		}
+		scaled := uint16(int16(*value.Number))
+		asdu = []byte{iecCScaled, 1, iecCotAct, 0, byte(common), byte(common >> 8), byte(ioa), byte(ioa >> 8), byte(ioa >> 16), byte(scaled), byte(scaled >> 8), 0}
+	default:
+		if value.Number == nil {
+			return fmt.Errorf("IEC104 numeric write requires numeric value")
+		}
+		bits := math.Float32bits(float32(*value.Number))
+		asdu = []byte{
+			iecCFloat, 1, iecCotAct, 0, byte(common), byte(common >> 8),
+			byte(ioa), byte(ioa >> 8), byte(ioa >> 16),
+			byte(bits), byte(bits >> 8), byte(bits >> 16), byte(bits >> 24), 0,
+		}
+	}
+	return d.sendIFrame(conn, asdu)
 }
 
 func (d *iec104Driver) Test(ctx context.Context, tags []Tag) error {
-	_, err := d.Read(ctx, tags)
-	return err
+	address := net.JoinHostPort(d.channel.Host, strconv.Itoa(d.channel.Port))
+	timeout := 3 * time.Second
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < timeout {
+		timeout = time.Until(deadline)
+	}
+	conn, err := dialCaptured(d.channel.ID, "tcp", address, timeout)
+	if err != nil {
+		return fmt.Errorf("IEC104 connect %s: %w", address, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if _, err := conn.Write([]byte{iecStart, 0x04, iecStartDTAct, 0, 0, 0}); err != nil {
+		return err
+	}
+	resp := make([]byte, 6)
+	if _, err := conn.Read(resp); err != nil {
+		return err
+	}
+	if resp[0] != iecStart || resp[2] != iecStartDTCon {
+		return fmt.Errorf("IEC104 STARTDT not confirmed")
+	}
+	return nil
 }
 
 func (d *iec104Driver) loop(ctx context.Context) {
 	defer close(d.done)
+	if offset := StartOffsetFromContext(ctx); offset > 0 {
+		timer := time.NewTimer(offset)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 	interval := time.Duration(d.channel.PollIntervalMs) * time.Millisecond
 	if interval < time.Second {
 		interval = time.Second
 	}
+	failures := 0
 	for {
 		if ctx.Err() != nil {
 			return
@@ -136,14 +219,18 @@ func (d *iec104Driver) loop(ctx context.Context) {
 		address := net.JoinHostPort(d.channel.Host, strconv.Itoa(d.channel.Port))
 		conn, err := dialCaptured(d.channel.ID, "tcp", address, 3*time.Second)
 		if err != nil {
+			failures++
 			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "offline", Detail: "IEC104 connect " + address + ": " + err.Error()})
+			timer := time.NewTimer(ComputeBackoff(2*time.Second, failures))
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(2 * time.Second):
+			case <-timer.C:
 				continue
 			}
 		}
+		failures = 0
 		d.mu.Lock()
 		d.conn = conn
 		d.sendSeq, d.recvSeq = 0, 0
@@ -162,34 +249,49 @@ func (d *iec104Driver) loop(ctx context.Context) {
 }
 
 func (d *iec104Driver) session(ctx context.Context, conn net.Conn, interval time.Duration) error {
-	if _, err := conn.Write([]byte{0x68, 0x04, 0x07, 0, 0, 0}); err != nil {
+	if err := d.writeRaw(conn, []byte{iecStart, 0x04, iecStartDTAct, 0, 0, 0}); err != nil {
 		return err
 	}
 	buf := make([]byte, 0, 4096)
 	started := false
 	lastInterrogation := time.Time{}
-	tick := time.NewTicker(interval)
-	defer tick.Stop()
+	lastActivity := time.Now()
+	const t3Keepalive = 15 * time.Second
+
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 		chunk := make([]byte, 2048)
 		n, err := conn.Read(chunk)
 		if n > 0 {
+			lastActivity = time.Now()
 			buf = append(buf, chunk[:n]...)
 			frames, rest := splitIECFrames(buf)
 			buf = rest
 			for _, raw := range frames {
 				frame := decodeIECFrame(raw)
 				switch frame.kind {
-				case 0x0b:
+				case iecStartDTCon:
 					started = true
-					d.setStatus(ChannelStatus{ID: d.channel.ID, State: "online", Detail: "STARTDT confirmed"})
-				case 0x00:
-					d.handleIECData(frame)
-					if frame.sendSeq >= d.recvSeq {
-						d.recvSeq = frame.sendSeq + 1
+					ms := int64(0)
+					d.setStatus(ChannelStatus{ID: d.channel.ID, State: "online", Detail: "OK 0ms (STARTDT confirmed)", CycleMs: &ms})
+				case iecTestFRAct:
+					if werr := d.writeRaw(conn, []byte{iecStart, 0x04, iecTestFRCon, 0, 0, 0}); werr != nil {
+						return werr
 					}
-					_, _ = conn.Write(encodeIECSFrame(d.recvSeq))
+				case iecTestFRCon:
+					// keepalive acknowledged
+				case 0x00:
+					cycleStart := time.Now()
+					d.handleIECData(frame)
+					d.mu.Lock()
+					d.recvSeq = (frame.sendSeq + 1) & iecSeqMask
+					ack := d.recvSeq
+					d.mu.Unlock()
+					if werr := d.writeRaw(conn, encodeIECSFrame(ack)); werr != nil {
+						return werr
+					}
+					ms := time.Since(cycleStart).Milliseconds()
+					d.setStatus(ChannelStatus{ID: d.channel.ID, State: "online", Detail: fmt.Sprintf("OK %dms", ms), CycleMs: &ms})
 				}
 			}
 		}
@@ -202,6 +304,12 @@ func (d *iec104Driver) session(ctx context.Context, conn net.Conn, interval time
 			}
 			lastInterrogation = time.Now()
 		}
+		if started && time.Since(lastActivity) >= t3Keepalive {
+			if err := d.writeRaw(conn, []byte{iecStart, 0x04, iecTestFRAct, 0, 0, 0}); err != nil {
+				return err
+			}
+			lastActivity = time.Now()
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -210,38 +318,83 @@ func (d *iec104Driver) session(ctx context.Context, conn net.Conn, interval time
 	}
 }
 
-func (d *iec104Driver) sendInterrogation(conn net.Conn) error {
-	common := 1
-	if raw, ok := d.channel.Params["commonAddress"]; ok {
-		if n, err := strconv.Atoi(fmt.Sprint(raw)); err == nil && n > 0 {
-			common = n
-		}
-	}
-	qoi := byte(20)
-	asdu := []byte{iecCic, 1, iecCotAct, 0, byte(common), byte(common >> 8), 0, 0, 0, qoi}
+func (d *iec104Driver) writeRaw(conn net.Conn, data []byte) error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	_, err := conn.Write(data)
+	return err
+}
+
+func (d *iec104Driver) sendIFrame(conn net.Conn, asdu []byte) error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	d.mu.Lock()
 	seq, ack := d.sendSeq, d.recvSeq
-	d.sendSeq++
+	d.sendSeq = (d.sendSeq + 1) & iecSeqMask
 	d.mu.Unlock()
 	frame := encodeIECIFrame(asdu, seq, ack)
 	_, err := conn.Write(frame)
 	return err
 }
 
+func (d *iec104Driver) commonAddress() int {
+	common := 1
+	if raw, ok := d.channel.Params["commonAddress"]; ok {
+		if n, err := strconv.Atoi(fmt.Sprint(raw)); err == nil && n > 0 {
+			common = n
+		}
+	}
+	return common
+}
+
+func (d *iec104Driver) sendInterrogation(conn net.Conn) error {
+	common := d.commonAddress()
+	qoi := byte(20)
+	asdu := []byte{iecCic, 1, iecCotAct, 0, byte(common), byte(common >> 8), 0, 0, 0, qoi}
+	return d.sendIFrame(conn, asdu)
+}
+
+func parseIECIOA(address string) (uint32, error) {
+	ioa := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(address)), "IOA:")
+	n, err := strconv.ParseUint(ioa, 10, 24)
+	if err != nil {
+		return 0, fmt.Errorf("invalid IEC104 IOA %q: %w", address, err)
+	}
+	return uint32(n), nil
+}
+
+func iecQualityFromQDS(qds byte) Quality {
+	if qds&0x80 != 0 { // IV (Invalid)
+		return QualityBad
+	}
+	if qds&0x70 != 0 { // NT / SB / BL
+		return QualityUncertain
+	}
+	return QualityGood
+}
+
 func (d *iec104Driver) handleIECData(frame iecFrame) {
 	for _, point := range frame.points {
 		for _, tag := range d.tags {
-			ioa := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(tag.Address)), "IOA:")
-			want, err := strconv.ParseUint(ioa, 10, 32)
-			if err != nil || uint32(want) != point.ioa {
+			want, err := parseIECIOA(tag.Address)
+			if err != nil || want != point.ioa {
 				continue
 			}
-			if (frame.typeID == iecMSp && tag.DataType == "Bool") || (frame.typeID == iecMMeNc && tag.DataType != "Bool") {
-				d.mu.Lock()
-				d.latest[tag.ID] = point.value
-				d.mu.Unlock()
+			isBoolType := frame.typeID == iecMSp || frame.typeID == iecMDp
+			isNumType := frame.typeID == iecMMeNc || frame.typeID == iecMMeNb || frame.typeID == iecMMeNa
+			if (isBoolType && tag.DataType == "Bool") || (isNumType && tag.DataType != "Bool") {
 				now := time.Now().UnixMilli()
-				d.publish(Sample{TagID: tag.ID, Value: point.value, Quality: QualityGood, SampledAt: now, ReceivedAt: now})
+				sample := Sample{
+					TagID:      tag.ID,
+					Value:      point.value,
+					Quality:    iecQualityFromQDS(point.qds),
+					SampledAt:  now,
+					ReceivedAt: now,
+				}
+				d.mu.Lock()
+				d.latest[tag.ID] = sample
+				d.mu.Unlock()
+				d.publish(sample)
 			}
 		}
 	}
@@ -280,38 +433,91 @@ func decodeIECFrame(buf []byte) iecFrame {
 		return iecFrame{kind: c0}
 	}
 	if c0&3 == 1 {
-		return iecFrame{kind: 0x01, recvSeq: uint16(buf[4]>>1) | uint16(buf[5])<<7}
+		return iecFrame{kind: 0x01, recvSeq: (uint16(buf[4]>>1) | uint16(buf[5])<<7) & iecSeqMask}
 	}
-	f := iecFrame{kind: 0, sendSeq: uint16(buf[2]>>1) | uint16(buf[3])<<7, recvSeq: uint16(buf[4]>>1) | uint16(buf[5])<<7}
+	f := iecFrame{
+		kind:    0,
+		sendSeq: (uint16(buf[2]>>1) | uint16(buf[3])<<7) & iecSeqMask,
+		recvSeq: (uint16(buf[4]>>1) | uint16(buf[5])<<7) & iecSeqMask,
+	}
 	if len(buf) < 12 {
 		return f
 	}
 	b := buf[6:]
 	f.typeID = b[0]
+	sq := (b[1] & 0x80) != 0
 	count := int(b[1] & 0x7f)
 	f.cot = binary.LittleEndian.Uint16(b[2:4])
 	f.common = binary.LittleEndian.Uint16(b[4:6])
 	o := 6
-	for i := 0; i < count && o+3 <= len(b); i++ {
-		ioa := uint32(b[o]) | uint32(b[o+1])<<8 | uint32(b[o+2])<<16
+	var baseIOA uint32
+	if sq {
+		if o+3 > len(b) {
+			return f
+		}
+		baseIOA = uint32(b[o]) | uint32(b[o+1])<<8 | uint32(b[o+2])<<16
 		o += 3
-		if f.typeID == iecMSp && o < len(b) {
+	}
+	for i := 0; i < count; i++ {
+		var ioa uint32
+		if sq {
+			ioa = baseIOA + uint32(i)
+		} else {
+			if o+3 > len(b) {
+				break
+			}
+			ioa = uint32(b[o]) | uint32(b[o+1])<<8 | uint32(b[o+2])<<16
+			o += 3
+		}
+		switch f.typeID {
+		case iecMSp:
+			if o+1 > len(b) {
+				return f
+			}
 			q := b[o]
 			o++
-			f.points = append(f.points, iecPoint{ioa: ioa, value: BoolValue(q&1 != 0), qds: q})
-		} else if f.typeID == iecMMeNc && o+5 <= len(b) {
-			v := math.Float32frombits(binary.LittleEndian.Uint32(b[o:]))
+			f.points = append(f.points, iecPoint{ioa: ioa, value: BoolValue(q&1 != 0), qds: q & 0xF0})
+		case iecMDp:
+			if o+1 > len(b) {
+				return f
+			}
+			q := b[o]
+			o++
+			f.points = append(f.points, iecPoint{ioa: ioa, value: BoolValue((q & 0x03) == 2), qds: q & 0xF0})
+		case iecMMeNa:
+			if o+3 > len(b) {
+				return f
+			}
+			raw := int16(binary.LittleEndian.Uint16(b[o : o+2]))
+			q := b[o+2]
+			o += 3
+			f.points = append(f.points, iecPoint{ioa: ioa, value: NumberValue(float64(raw) / 32768.0), qds: q})
+		case iecMMeNb:
+			if o+3 > len(b) {
+				return f
+			}
+			raw := int16(binary.LittleEndian.Uint16(b[o : o+2]))
+			q := b[o+2]
+			o += 3
+			f.points = append(f.points, iecPoint{ioa: ioa, value: NumberValue(float64(raw)), qds: q})
+		case iecMMeNc:
+			if o+5 > len(b) {
+				return f
+			}
+			v := math.Float32frombits(binary.LittleEndian.Uint32(b[o : o+4]))
 			q := b[o+4]
 			o += 5
 			f.points = append(f.points, iecPoint{ioa: ioa, value: NumberValue(float64(v)), qds: q})
-		} else {
-			break
+		default:
+			return f
 		}
 	}
 	return f
 }
 
 func encodeIECIFrame(asdu []byte, send, recv uint16) []byte {
+	send &= iecSeqMask
+	recv &= iecSeqMask
 	f := make([]byte, len(asdu)+6)
 	f[0], f[1] = iecStart, byte(len(asdu)+4)
 	f[2], f[3] = byte(send<<1), byte(send>>7)
@@ -321,5 +527,6 @@ func encodeIECIFrame(asdu []byte, send, recv uint16) []byte {
 }
 
 func encodeIECSFrame(recv uint16) []byte {
+	recv &= iecSeqMask
 	return []byte{iecStart, 4, 1, 0, byte(recv << 1), byte(recv >> 7)}
 }

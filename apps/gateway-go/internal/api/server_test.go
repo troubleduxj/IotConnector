@@ -139,13 +139,22 @@ func TestChannelDriverEndpointPersistsGraySwitch(t *testing.T) {
 		t.Fatalf("stored driver=%v, want bacnet-go", got)
 	}
 
+	request = httptest.NewRequest(http.MethodPut, "/api/channels/bac-1/driver", strings.NewReader(`{"driver":"simulation"}`))
+	request.Header.Set("Authorization", "Bearer "+testAdminToken)
+	request.Header.Set("Content-Type", "application/json")
+	recorder = httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK || server.cfg().Channels[0].Params["driver"] != "simulation" {
+		t.Fatalf("unexpected simulation response: status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+
 	request = httptest.NewRequest(http.MethodPut, "/api/channels/bac-1/driver", strings.NewReader(`{"driver":"node"}`))
 	request.Header.Set("Authorization", "Bearer "+testAdminToken)
 	request.Header.Set("Content-Type", "application/json")
 	recorder = httptest.NewRecorder()
 	server.Handler().ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusOK || server.cfg().Channels[0].Params["driver"] != "node" {
-		t.Fatalf("unexpected Node rollback response: status=%d body=%s", recorder.Code, recorder.Body.String())
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("deprecated node driver should be rejected with 400, got status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 
 	request = httptest.NewRequest(http.MethodPut, "/api/channels/bac-1/driver", strings.NewReader(`{"driver":"auto"}`))
@@ -408,6 +417,107 @@ func TestFirstLoginRequiresPasswordChange(t *testing.T) {
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
 		t.Fatalf("protected endpoint after change status=%d", response.Code)
+	}
+}
+
+func TestFullConfigReflectsChannelMutationsAndRedactsSecrets(t *testing.T) {
+	cfg := config.Config{
+		Raw: map[string]any{"channels": []any{}, "tags": []any{}},
+	}
+	server := NewServerWithOptions(cfg, acquisition.NewEngine(nil, nil, nil), SecurityOptions{AdminToken: testAdminToken})
+	defer server.Close()
+	handler := server.Handler()
+
+	// Create channel with secret password in params
+	req := httptest.NewRequest(http.MethodPost, "/api/channels", strings.NewReader(`{"name":"MQTT-1","protocol":"MQTT / Sparkplug B","host":"127.0.0.1","port":1883,"enabled":true,"pollIntervalMs":1000,"params":{"password":"top-secret-password"}}`))
+	req.Header.Set("Authorization", "Bearer "+testAdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("createChannel status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "top-secret-password") {
+		t.Fatalf("createChannel leaked plaintext password: %s", rec.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || created.ID == "" {
+		t.Fatalf("decode created channel: %v body=%s", err, rec.Body.String())
+	}
+
+	// GET /api/config must immediately reflect the newly created channel and redact password
+	req = httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	req.Header.Set("Authorization", "Bearer "+testAdminToken)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/config status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), created.ID) || !strings.Contains(rec.Body.String(), `"passwordSet":true`) {
+		t.Fatalf("GET /api/config missing fresh channel or redaction marker: %s", rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "top-secret-password") {
+		t.Fatalf("GET /api/config leaked password: %s", rec.Body.String())
+	}
+
+	// PUT /api/channels/{id} must also redact password in response
+	req = httptest.NewRequest(http.MethodPut, "/api/channels/"+created.ID, strings.NewReader(`{"name":"MQTT-1-Updated"}`))
+	req.Header.Set("Authorization", "Bearer "+testAdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/channels status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "top-secret-password") {
+		t.Fatalf("PUT /api/channels leaked stored password: %s", rec.Body.String())
+	}
+}
+
+func TestSystemInfoReportsRealCountsAndPort(t *testing.T) {
+	cfg := config.Config{
+		Raw: map[string]any{
+			"recipes": []any{map[string]any{"id": "r1", "name": "R1"}},
+			"scripts": []any{map[string]any{"id": "s1", "name": "S1"}, map[string]any{"id": "s2", "name": "S2"}},
+		},
+	}
+	server := NewServerWithOptions(cfg, acquisition.NewEngine(nil, nil, nil), SecurityOptions{AdminToken: testAdminToken, ListenPort: 18080})
+	defer server.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/system/info", nil)
+	req.Header.Set("Authorization", "Bearer "+testAdminToken)
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Port   int `json:"port"`
+		Counts struct {
+			Recipes int `json:"recipes"`
+			Scripts int `json:"scripts"`
+		} `json:"counts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Port != 18080 || payload.Counts.Recipes != 1 || payload.Counts.Scripts != 2 {
+		t.Fatalf("unexpected system info payload: %+v body=%s", payload, rec.Body.String())
+	}
+}
+
+func TestWriteTagReturnsErrorStatusOnUnknownTag(t *testing.T) {
+	server := NewServerWithOptions(config.Config{}, acquisition.NewEngine(nil, nil, nil), SecurityOptions{AdminToken: testAdminToken})
+	defer server.Close()
+	req := httptest.NewRequest(http.MethodPost, "/api/tags/no-such-tag/write", strings.NewReader(`{"value":123}`))
+	req.Header.Set("Authorization", "Bearer "+testAdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound && rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected non-200 status for failed write, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }
 

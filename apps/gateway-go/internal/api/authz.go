@@ -35,18 +35,33 @@ type access struct {
 }
 
 var (
-	public        = access{public: true}
-	signedIn      = access{role: RoleViewer, allowPending: true}
-	viewerOnly    = access{role: RoleViewer}
-	operatorOnly  = access{role: RoleOperator}
-	engineerOnly  = access{role: RoleEngineer}
-	adminOnly     = access{role: RoleAdmin}
-	routePolicies = map[string]access{} // pattern -> access，供测试检查覆盖面
+	public       = access{public: true}
+	signedIn     = access{role: RoleViewer, allowPending: true}
+	viewerOnly   = access{role: RoleViewer}
+	operatorOnly = access{role: RoleOperator}
+	engineerOnly = access{role: RoleEngineer}
+	adminOnly    = access{role: RoleAdmin}
 )
+
+// RoutePolicies 返回本服务器已注册路由的访问级别副本（并发安全，无包级全局竞争）。
+func (s *Server) RoutePolicies() map[string]access {
+	s.routePoliciesMu.RLock()
+	defer s.routePoliciesMu.RUnlock()
+	out := make(map[string]access, len(s.routePolicies))
+	for k, v := range s.routePolicies {
+		out[k] = v
+	}
+	return out
+}
 
 // route 注册一条路由并套上鉴权。pattern 形如 "GET /api/tags"。
 func (s *Server) route(mux *http.ServeMux, pattern string, a access, h http.HandlerFunc) {
-	routePolicies[pattern] = a
+	s.routePoliciesMu.Lock()
+	if s.routePolicies == nil {
+		s.routePolicies = make(map[string]access)
+	}
+	s.routePolicies[pattern] = a
+	s.routePoliciesMu.Unlock()
 	if a.public {
 		mux.HandleFunc(pattern, h)
 		return

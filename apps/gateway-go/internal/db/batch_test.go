@@ -51,8 +51,11 @@ func TestBatchRequeuesOnFailure(t *testing.T) {
 	database := openTemp(t)
 	batch := NewBatch(database)
 	batch.Exec(`INSERT INTO history_points(tag_id, ts, value) VALUES (?, ?, ?)`, "t1", 1, 1.0)
-	batch.Exec(`INSERT INTO no_such_table VALUES (1)`)
-	if err := batch.Flush(context.Background()); err == nil {
+	batch.Exec(`INSERT INTO history_points(tag_id, ts, value) VALUES (?, ?, ?)`, "t1", 2, 2.0)
+	// 使用已取消的上下文模拟瞬态写失败（如锁超时/短暂中断）：应原子回滚并放回队列重试。
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := batch.Flush(ctx); err == nil {
 		t.Fatal("expected failure")
 	}
 	if n := count(t, database, "history_points"); n != 0 {
@@ -60,6 +63,13 @@ func TestBatchRequeuesOnFailure(t *testing.T) {
 	}
 	if pending, _, failures := batch.Stats(); pending != 2 || failures != 1 {
 		t.Fatalf("pending=%d failures=%d", pending, failures)
+	}
+	// 恢复后再次 Flush 应全部落盘。
+	if err := batch.Flush(context.Background()); err != nil {
+		t.Fatalf("retry flush: %v", err)
+	}
+	if n := count(t, database, "history_points"); n != 2 {
+		t.Fatalf("after retry flush: %d", n)
 	}
 }
 

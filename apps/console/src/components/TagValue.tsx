@@ -42,6 +42,7 @@ export default function TagValue({ value, quality, ts, precision, unit }: TagVal
 
   const hasData = value !== undefined && value !== null;
   const isBad = quality === 'Bad';
+  const isUncertain = quality === 'Uncertain';
   return (
     <span
       className="inline-flex items-baseline gap-1.5"
@@ -49,17 +50,23 @@ export default function TagValue({ value, quality, ts, precision, unit }: TagVal
     >
       <span
         className={`w-1.5 h-1.5 rounded-full self-center shrink-0 transition-colors duration-300 ${
-          hasData ? (isBad ? 'bg-rose-500' : 'bg-emerald-500') : 'bg-slate-300'
+          hasData ? (isBad ? 'bg-rose-500' : isUncertain ? 'bg-amber-400' : 'bg-emerald-500') : 'bg-slate-300 dark:bg-slate-600'
         }`}
       />
       <span
         className={`font-mono font-bold tabular-nums px-1 rounded transition-colors duration-400 ${
-          !hasData ? 'text-slate-300' : isBad ? 'text-slate-400' : 'text-slate-800'
-        } ${flash ? 'bg-amber-100' : 'bg-transparent'}`}
+          !hasData
+            ? 'text-slate-400 dark:text-slate-500'
+            : isBad
+              ? 'text-slate-400 dark:text-slate-500'
+              : isUncertain
+                ? 'text-amber-700 dark:text-amber-300'
+                : 'text-slate-800 dark:text-slate-100'
+        } ${flash ? 'bg-amber-100 dark:bg-amber-500/20' : 'bg-transparent'}`}
       >
         {hasData ? formatValue(value, precision) : '—'}
       </span>
-      {unit && <span className="text-sm text-slate-500 font-normal">{unit}</span>}
+      {unit && <span className="text-sm text-slate-500 dark:text-slate-400 font-normal">{unit}</span>}
     </span>
   );
 }

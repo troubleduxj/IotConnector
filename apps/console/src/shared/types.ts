@@ -3,7 +3,7 @@
  * 关键原则：一个位号模型贯穿全系统 —— 网关引擎、控制台、存储、Historian 共用本定义。
  */
 
-/** 平台支持的南向协议（9 种，成熟度分阶段见 PRD §4.2） */
+/** 平台支持的南向协议（12 种，成熟度分阶段见 PRD §4.2） */
 export type Protocol =
   | 'Siemens Profinet'
   | 'OPC UA'
@@ -14,7 +14,9 @@ export type Protocol =
   | 'MQTT / Sparkplug B'
   | 'BACnet/IP'
   | 'IEC 60870-5-104'
-  | 'SNMP';
+  | 'SNMP'
+  | 'SQL / RDB'
+  | 'HTTP / REST API';
 
 /** 位号数据类型（网关原始类型；P0 阶段支持 Bool/Int16/Float） */
 export type DataType = 'Bool' | 'Int16' | 'UInt16' | 'Int32' | 'Float' | 'Double' | 'String';

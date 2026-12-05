@@ -1,4 +1,294 @@
 @import "tailwindcss";
 
+/* Tailwind CSS 4 class-driven dark mode (.dark on <html>) with (0,2,0) specificity so explicit dark:* overrides fallbacks */
+@custom-variant dark (&.dark, .dark &);
+
 /* 协议色等 Tailwind 类名位于 shared 包源码中，需显式纳入扫描（否则徽章样式丢失） */
 @source "./shared";
+
+/* 语义化 Design System Tokens（对齐 docs/UI_DESIGN_GUIDELINES.md + 工业暗色模式） */
+:root {
+  --fb-bg: #f8fafc;
+  --fb-surface: #ffffff;
+  --fb-surface-muted: #f8fafc;
+  --fb-border: #e2e8f0;
+  --fb-border-subtle: #f1f5f9;
+  --fb-text: #0f172a;
+  --fb-text-secondary: #475569;
+  --fb-text-muted: #64748b;
+  --fb-brand: #4f46e5;
+  --fb-scrollbar-track: transparent;
+  --fb-scrollbar-thumb: rgba(148, 163, 184, 0.45);
+  --fb-scrollbar-thumb-hover: rgba(100, 116, 139, 0.7);
+  --fb-chart-grid: #e2e8f0;
+  --fb-chart-axis: #64748b;
+}
+
+.dark {
+  --fb-bg: #020617;
+  --fb-surface: #0f172a;
+  --fb-surface-muted: #1e293b;
+  --fb-border: #1e293b;
+  --fb-border-subtle: #1e293b;
+  --fb-text: #f1f5f9;
+  --fb-text-secondary: #cbd5e1;
+  --fb-text-muted: #94a3b8;
+  --fb-brand: #6366f1;
+  --fb-scrollbar-track: transparent;
+  --fb-scrollbar-thumb: rgba(71, 85, 105, 0.65);
+  --fb-scrollbar-thumb-hover: rgba(100, 116, 139, 0.85);
+  --fb-chart-grid: #1e293b;
+  --fb-chart-axis: #94a3b8;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--fb-bg);
+    color: var(--fb-text);
+  }
+
+  /* 工业级细滚动条 */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--fb-scrollbar-thumb) var(--fb-scrollbar-track);
+  }
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  *::-webkit-scrollbar-track {
+    background: var(--fb-scrollbar-track);
+  }
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--fb-scrollbar-thumb);
+    border-radius: 9999px;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--fb-scrollbar-thumb-hover);
+  }
+
+  /* 暗色模式下原生表单控件配色与下拉菜单适配 */
+  .dark input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  .dark select,
+  .dark textarea {
+    color-scheme: dark;
+  }
+  .dark select option {
+    background-color: #0f172a;
+    color: #f1f5f9;
+  }
+}
+
+/* 替代无效的 scrollbar-hide 占位类，提供干净的隐形细滚动条 */
+.fb-scroll-subtle {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(100, 116, 139, 0.35) transparent;
+}
+.fb-scroll-subtle::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+.fb-scroll-subtle::-webkit-scrollbar-thumb {
+  background-color: rgba(100, 116, 139, 0.35);
+  border-radius: 9999px;
+}
+
+/* 工业数字主角：等宽对齐数字 */
+.fb-num {
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+ * 暗色模式语义表层兜底（specificity 0,1,0 置于 @layer utilities 末尾）：
+ * 既能让既有页面立即获得协调的高对比工业暗色主题，又不干扰任何组件显式声明的 dark:* 类名（0,2,0）。
+ */
+@layer utilities {
+  :where(.dark) .bg-\[\#F8FAFC\] {
+    background-color: #020617;
+  }
+  :where(.dark) .bg-white {
+    background-color: #0f172a;
+  }
+  :where(.dark) .bg-slate-50,
+  :where(.dark) .bg-slate-50\/70,
+  :where(.dark) .bg-slate-50\/80 {
+    background-color: #162032;
+  }
+  :where(.dark) .bg-slate-100,
+  :where(.dark) .bg-slate-100\/50 {
+    background-color: #1e293b;
+  }
+  :where(.dark) .bg-slate-200 {
+    background-color: #334155;
+  }
+  :where(.dark) .border-slate-200 {
+    border-color: #1e293b;
+  }
+  :where(.dark) .border-slate-100 {
+    border-color: rgba(30, 41, 59, 0.85);
+  }
+  :where(.dark) .border-slate-300 {
+    border-color: #334155;
+  }
+  :where(.dark) .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+    border-color: rgba(30, 41, 59, 0.85);
+  }
+  :where(.dark) .divide-slate-200 > :not([hidden]) ~ :not([hidden]) {
+    border-color: #1e293b;
+  }
+  :where(.dark) .text-slate-900 {
+    color: #f8fafc;
+  }
+  :where(.dark) .text-slate-800 {
+    color: #f1f5f9;
+  }
+  :where(.dark) .text-slate-700 {
+    color: #e2e8f0;
+  }
+  :where(.dark) .text-slate-600 {
+    color: #cbd5e1;
+  }
+  :where(.dark) .text-slate-500 {
+    color: #94a3b8;
+  }
+  :where(.dark) .hover\:bg-slate-50:hover,
+  :where(.dark) .hover\:bg-slate-50\/80:hover {
+    background-color: rgba(30, 41, 59, 0.65);
+  }
+  :where(.dark) .hover\:bg-slate-100:hover {
+    background-color: #1e293b;
+  }
+  :where(.dark) .hover\:text-slate-700:hover,
+  :where(.dark) .hover\:text-slate-800:hover {
+    color: #f8fafc;
+  }
+
+  /* 语义浅色底徽章与提示条暗色柔和化 */
+  :where(.dark) .bg-indigo-50 {
+    background-color: rgba(99, 102, 241, 0.14);
+  }
+  :where(.dark) .bg-indigo-100 {
+    background-color: rgba(99, 102, 241, 0.22);
+  }
+  :where(.dark) .border-indigo-200,
+  :where(.dark) .border-indigo-300 {
+    border-color: rgba(99, 102, 241, 0.4);
+  }
+  :where(.dark) .text-indigo-700,
+  :where(.dark) .text-indigo-600 {
+    color: #a5b4fc;
+  }
+  :where(.dark) .hover\:bg-indigo-50:hover {
+    background-color: rgba(99, 102, 241, 0.18);
+  }
+
+  :where(.dark) .bg-emerald-50,
+  :where(.dark) .bg-green-50 {
+    background-color: rgba(16, 185, 129, 0.14);
+  }
+  :where(.dark) .bg-emerald-100,
+  :where(.dark) .bg-green-100 {
+    background-color: rgba(16, 185, 129, 0.2);
+  }
+  :where(.dark) .border-emerald-200,
+  :where(.dark) .border-emerald-300,
+  :where(.dark) .border-green-200 {
+    border-color: rgba(16, 185, 129, 0.36);
+  }
+  :where(.dark) .text-emerald-700,
+  :where(.dark) .text-emerald-600,
+  :where(.dark) .text-green-700 {
+    color: #6ee7b7;
+  }
+
+  :where(.dark) .bg-amber-50 {
+    background-color: rgba(245, 158, 11, 0.14);
+  }
+  :where(.dark) .bg-amber-100 {
+    background-color: rgba(245, 158, 11, 0.22);
+  }
+  :where(.dark) .border-amber-200,
+  :where(.dark) .border-amber-300,
+  :where(.dark) .border-amber-400 {
+    border-color: rgba(245, 158, 11, 0.38);
+  }
+  :where(.dark) .text-amber-700,
+  :where(.dark) .text-amber-600 {
+    color: #fcd34d;
+  }
+
+  :where(.dark) .bg-rose-50,
+  :where(.dark) .bg-red-50 {
+    background-color: rgba(244, 63, 94, 0.14);
+  }
+  :where(.dark) .bg-rose-100,
+  :where(.dark) .bg-red-100 {
+    background-color: rgba(244, 63, 94, 0.22);
+  }
+  :where(.dark) .border-rose-200,
+  :where(.dark) .border-rose-300,
+  :where(.dark) .border-red-200,
+  :where(.dark) .border-red-300 {
+    border-color: rgba(244, 63, 94, 0.38);
+  }
+  :where(.dark) .text-rose-700,
+  :where(.dark) .text-rose-600,
+  :where(.dark) .text-red-600 {
+    color: #fda4af;
+  }
+  :where(.dark) .hover\:bg-rose-50:hover,
+  :where(.dark) .hover\:bg-red-50:hover {
+    background-color: rgba(244, 63, 94, 0.18);
+  }
+
+  :where(.dark) .bg-blue-50,
+  :where(.dark) .bg-cyan-50 {
+    background-color: rgba(56, 189, 248, 0.14);
+  }
+  :where(.dark) .bg-blue-100,
+  :where(.dark) .bg-cyan-100 {
+    background-color: rgba(56, 189, 248, 0.2);
+  }
+  :where(.dark) .border-blue-200,
+  :where(.dark) .border-blue-300,
+  :where(.dark) .border-cyan-200,
+  :where(.dark) .border-cyan-300 {
+    border-color: rgba(56, 189, 248, 0.36);
+  }
+  :where(.dark) .text-blue-700,
+  :where(.dark) .text-blue-600,
+  :where(.dark) .text-cyan-700,
+  :where(.dark) .text-cyan-600 {
+    color: #7dd3fc;
+  }
+
+  :where(.dark) .bg-purple-50 {
+    background-color: rgba(168, 85, 247, 0.14);
+  }
+  :where(.dark) .border-purple-200,
+  :where(.dark) .border-purple-300 {
+    border-color: rgba(168, 85, 247, 0.38);
+  }
+  :where(.dark) .text-purple-700,
+  :where(.dark) .text-purple-600 {
+    color: #d8b4fe;
+  }
+}
+
+/* 暗色模式下 Recharts 坐标轴/网格/默认浮层适配 */
+.dark .recharts-cartesian-grid line {
+  stroke: #1e293b;
+}
+.dark .recharts-cartesian-axis-tick-value {
+  fill: #94a3b8;
+}
+.dark .recharts-cartesian-axis-line,
+.dark .recharts-cartesian-axis-tick-line {
+  stroke: #334155;
+}
+.dark .recharts-default-tooltip {
+  background-color: #0f172a !important;
+  border-color: #334155 !important;
+  color: #f1f5f9 !important;
+}

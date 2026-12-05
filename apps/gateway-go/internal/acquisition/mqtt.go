@@ -2,6 +2,7 @@ package acquisition
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -12,6 +13,11 @@ import (
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
 
+type mqttLatestEntry struct {
+	value      Value
+	receivedAt int64
+}
+
 type mqttDriver struct {
 	channel   Channel
 	tags      []Tag
@@ -19,14 +25,48 @@ type mqttDriver struct {
 	setStatus func(ChannelStatus)
 
 	mu     sync.RWMutex
-	latest map[string]Value
+	latest map[string]mqttLatestEntry
 	client mqtt.Client
 	cancel context.CancelFunc
 	done   chan struct{}
 }
 
 func newMQTTDriver(channel Channel, tags []Tag, publish func(Sample), setStatus func(ChannelStatus)) Driver {
-	return &mqttDriver{channel: channel, tags: tags, publish: publish, setStatus: setStatus, latest: make(map[string]Value)}
+	return &mqttDriver{channel: channel, tags: tags, publish: publish, setStatus: setStatus, latest: make(map[string]mqttLatestEntry)}
+}
+
+func (d *mqttDriver) brokerURL() string {
+	host := strings.TrimSpace(d.channel.Host)
+	if strings.Contains(host, "://") {
+		return host
+	}
+	scheme := "tcp"
+	if d.channel.Params != nil {
+		if useTLS, ok := d.channel.Params["tls"].(bool); ok && useTLS {
+			scheme = "ssl"
+		}
+	}
+	if d.channel.Port == 8883 {
+		scheme = "ssl"
+	}
+	return fmt.Sprintf("%s://%s:%d", scheme, host, d.channel.Port)
+}
+
+func (d *mqttDriver) newClientOptions(broker string) *mqtt.ClientOptions {
+	opts := mqtt.NewClientOptions().AddBroker(broker).SetClientID("factorybridge-" + d.channel.ID)
+	opts.SetAutoReconnect(true).SetConnectRetry(true).SetConnectRetryInterval(2 * time.Second)
+	if strings.HasPrefix(broker, "ssl://") || strings.HasPrefix(broker, "mqtts://") || strings.HasPrefix(broker, "tls://") {
+		opts.SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12})
+	}
+	if d.channel.Params != nil {
+		if username, ok := d.channel.Params["username"].(string); ok && username != "" {
+			opts.SetUsername(username)
+		}
+		if password, ok := d.channel.Params["password"].(string); ok && password != "" {
+			opts.SetPassword(password)
+		}
+	}
+	return opts
 }
 
 func (d *mqttDriver) Start(parent context.Context) error {
@@ -40,20 +80,15 @@ func (d *mqttDriver) Start(parent context.Context) error {
 	d.done = make(chan struct{})
 	d.mu.Unlock()
 
-	broker := fmt.Sprintf("tcp://%s:%d", d.channel.Host, d.channel.Port)
-	opts := mqtt.NewClientOptions().AddBroker(broker).SetClientID("factorybridge-" + d.channel.ID)
-	opts.SetAutoReconnect(true).SetConnectRetry(true).SetConnectRetryInterval(2 * time.Second)
-	if username, ok := d.channel.Params["username"].(string); ok {
-		opts.SetUsername(username)
-	}
-	if password, ok := d.channel.Params["password"].(string); ok {
-		opts.SetPassword(password)
-	}
+	broker := d.brokerURL()
+	opts := d.newClientOptions(broker)
 	opts.OnConnect = func(client mqtt.Client) {
+		subscribed := map[string]bool{}
 		for _, tag := range d.tags {
-			if tag.Address == "" {
+			if tag.Address == "" || subscribed[tag.Address] {
 				continue
 			}
+			subscribed[tag.Address] = true
 			client.Subscribe(tag.Address, 0, d.onMessage)
 		}
 		d.setStatus(ChannelStatus{ID: d.channel.ID, State: "connecting", Detail: "MQTT connected; waiting for samples"})
@@ -62,21 +97,12 @@ func (d *mqttDriver) Start(parent context.Context) error {
 		d.setStatus(ChannelStatus{ID: d.channel.ID, State: "offline", Detail: "MQTT connection lost: " + err.Error()})
 	}
 	client := mqtt.NewClient(opts)
-	token := client.Connect()
-	if !token.WaitTimeout(5*time.Second) || token.Error() != nil {
-		err := token.Error()
-		if err == nil {
-			err = fmt.Errorf("MQTT connection timeout")
-		}
-		d.mu.Lock()
-		d.cancel()
-		d.cancel = nil
-		d.mu.Unlock()
-		return fmt.Errorf("MQTT connect %s: %w", broker, err)
-	}
 	d.mu.Lock()
 	d.client = client
 	d.mu.Unlock()
+	// Non-blocking connect with Paho SetConnectRetry(true): if broker is down at
+	// gateway boot, the channel keeps retrying in the background instead of dying permanently.
+	client.Connect()
 	go d.loop(ctx)
 	return nil
 }
@@ -90,7 +116,7 @@ func (d *mqttDriver) Stop(ctx context.Context) error {
 		return nil
 	}
 	cancel()
-	if client != nil && client.IsConnected() {
+	if client != nil {
 		client.Disconnect(250)
 	}
 	select {
@@ -102,21 +128,38 @@ func (d *mqttDriver) Stop(ctx context.Context) error {
 	}
 }
 
+func (d *mqttDriver) staleThresholdMs() int64 {
+	pollMs := int64(d.channel.PollIntervalMs)
+	if pollMs < 1000 {
+		pollMs = 1000
+	}
+	threshold := pollMs * 5
+	if threshold < 30_000 {
+		threshold = 30_000
+	}
+	return threshold
+}
+
 func (d *mqttDriver) Read(ctx context.Context, tags []Tag) ([]Sample, error) {
 	d.mu.RLock()
-	values := make(map[string]Value, len(d.latest))
-	for id, value := range d.latest {
-		values[id] = value
+	values := make(map[string]mqttLatestEntry, len(d.latest))
+	for id, entry := range d.latest {
+		values[id] = entry
 	}
 	d.mu.RUnlock()
 	if len(values) == 0 {
 		return nil, fmt.Errorf("MQTT has not received a sample")
 	}
 	now := time.Now().UnixMilli()
+	staleMs := d.staleThresholdMs()
 	result := make([]Sample, 0, len(tags))
 	for _, tag := range tags {
-		if value, ok := values[tag.ID]; ok {
-			result = append(result, Sample{TagID: tag.ID, Value: value, Quality: QualityGood, SampledAt: now, ReceivedAt: now})
+		if entry, ok := values[tag.ID]; ok {
+			quality := QualityGood
+			if entry.receivedAt > 0 && now-entry.receivedAt > staleMs {
+				quality = QualityUncertain
+			}
+			result = append(result, Sample{TagID: tag.ID, Value: entry.value, Quality: quality, SampledAt: now, ReceivedAt: now})
 		}
 	}
 	if len(result) == 0 {
@@ -141,8 +184,22 @@ func (d *mqttDriver) Write(ctx context.Context, tag Tag, value Value) error {
 }
 
 func (d *mqttDriver) Test(ctx context.Context, tags []Tag) error {
-	_, err := d.Read(ctx, tags)
-	return err
+	broker := d.brokerURL()
+	opts := d.newClientOptions(broker).SetClientID("factorybridge-test-" + d.channel.ID).SetConnectRetry(false).SetAutoReconnect(false)
+	client := mqtt.NewClient(opts)
+	token := client.Connect()
+	timeout := 4 * time.Second
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < timeout {
+		timeout = time.Until(deadline)
+	}
+	if !token.WaitTimeout(timeout) {
+		return fmt.Errorf("MQTT connect timeout %s", broker)
+	}
+	if err := token.Error(); err != nil {
+		return fmt.Errorf("MQTT connect %s: %w", broker, err)
+	}
+	client.Disconnect(100)
+	return nil
 }
 
 func (d *mqttDriver) loop(ctx context.Context) {
@@ -154,13 +211,22 @@ func (d *mqttDriver) loop(ctx context.Context) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
+		started := time.Now()
 		if samples, err := d.Read(ctx, d.tags); err == nil {
 			for _, sample := range samples {
 				d.publish(sample)
 			}
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "online", Detail: fmt.Sprintf("OK %d samples", len(samples))})
+			ms := time.Since(started).Milliseconds()
+			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "online", Detail: fmt.Sprintf("OK %dms (%d samples)", ms, len(samples)), CycleMs: &ms})
 		} else if ctx.Err() == nil {
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "offline", Detail: err.Error()})
+			d.mu.RLock()
+			connected := d.client != nil && d.client.IsConnected()
+			d.mu.RUnlock()
+			state := "offline"
+			if connected {
+				state = "connecting"
+			}
+			d.setStatus(ChannelStatus{ID: d.channel.ID, State: state, Detail: err.Error()})
 		}
 		select {
 		case <-ctx.Done():
@@ -171,27 +237,32 @@ func (d *mqttDriver) loop(ctx context.Context) {
 }
 
 func (d *mqttDriver) onMessage(_ mqtt.Client, message mqtt.Message) {
+	topic := message.Topic()
+	payload := message.Payload()
 	d.mu.RLock()
-	var tag *Tag
+	matched := make([]Tag, 0, 2)
 	for i := range d.tags {
-		if d.tags[i].Address == message.Topic() {
-			tag = &d.tags[i]
-			break
+		if d.tags[i].Address == topic {
+			matched = append(matched, d.tags[i])
 		}
 	}
 	d.mu.RUnlock()
-	if tag == nil {
+	if len(matched) == 0 {
 		return
 	}
-	path := ""
-	if dot := strings.LastIndex(tag.Name, "."); dot >= 0 {
-		path = strings.ToLower(tag.Name[dot+1:])
-	}
-	value, ok := decodeMQTTValuePath(message.Payload(), tag.DataType, path)
-	if ok {
-		d.mu.Lock()
-		d.latest[tag.ID] = value
-		d.mu.Unlock()
+	now := time.Now().UnixMilli()
+	// Evaluate ALL tags subscribed to a shared topic so multi-field JSON payloads update every tag.
+	for _, tag := range matched {
+		path := ""
+		if dot := strings.LastIndex(tag.Name, "."); dot >= 0 {
+			path = strings.ToLower(tag.Name[dot+1:])
+		}
+		value, ok := decodeMQTTValuePath(payload, tag.DataType, path)
+		if ok {
+			d.mu.Lock()
+			d.latest[tag.ID] = mqttLatestEntry{value: value, receivedAt: now}
+			d.mu.Unlock()
+		}
 	}
 }
 
@@ -207,7 +278,17 @@ func decodeMQTTValuePath(payload []byte, dataType, path string) (Value, bool) {
 	if json.Unmarshal(payload, &object) == nil {
 		var selected any
 		if path != "" {
-			selected = object[path]
+			// Match exact key or case-insensitive key
+			if v, exists := object[path]; exists {
+				selected = v
+			} else {
+				for k, v := range object {
+					if strings.EqualFold(k, path) {
+						selected = v
+						break
+					}
+				}
+			}
 		}
 		if selected == nil {
 			selected = object["value"]

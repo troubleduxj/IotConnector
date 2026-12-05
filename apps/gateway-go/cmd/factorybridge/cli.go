@@ -133,6 +133,7 @@ type runOptions struct {
 	host      string
 	port      int
 	logLevel  slog.Level
+	logFile   string
 	dev       bool
 	devNoAuth bool
 	devPass   string
@@ -150,6 +151,7 @@ func cmdRun(args []string, _ io.Writer, stderr io.Writer) int {
 	dataDir := fs.String("data-dir", setting("dataDir", defaultDataDir()), "数据目录（config.json、gateway.db 等）；环境变量 FB_DATA_DIR")
 	port := fs.Int("port", settingInt("port", 18080), "HTTP 端口；环境变量 FB_PORT")
 	logLevel := fs.String("log-level", setting("logLevel", "info"), "日志级别 debug|info|warn|error；环境变量 FB_LOG_LEVEL")
+	logFile := fs.String("log-file", setting("logFile", os.Getenv("FB_LOG_FILE")), "轮转日志文件路径（Windows 服务模式下默认写入 <dataDir>/logs/gateway.log）；环境变量 FB_LOG_FILE")
 	webDir := fs.String("web-dir", setting("webDir", defaultWebDir()), "控制台静态文件目录（含 index.html）；留空则只提供 API")
 	tlsCert := fs.String("tls-cert", setting("tlsCert", ""), "TLS 证书（PEM）；监听非回环地址时未指定则生成自签名证书")
 	tlsKey := fs.String("tls-key", setting("tlsKey", ""), "TLS 私钥（PEM）")
@@ -192,7 +194,7 @@ func cmdRun(args []string, _ io.Writer, stderr io.Writer) int {
 	} else {
 		*dataDir = resolved
 	}
-	opts := runOptions{tlsCert: *tlsCert, tlsKey: *tlsKey, allowCIDR: *allowCIDR, dataDir: *dataDir, webDir: *webDir, host: *host, port: *port, logLevel: level,
+	opts := runOptions{tlsCert: *tlsCert, tlsKey: *tlsKey, allowCIDR: *allowCIDR, dataDir: *dataDir, webDir: *webDir, host: *host, port: *port, logLevel: level, logFile: *logFile,
 		dev: *dev, devNoAuth: *devNoAuth, devPass: os.Getenv("FB_DEV_PASSWORD")}
 	if runningUnderSCM() {
 		// 由 Windows 服务管理器启动。单服务进程（SERVICE_WIN32_OWN_PROCESS）中 svc.Run 不按名称分派，

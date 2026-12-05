@@ -1,8 +1,19 @@
 import React, { useRef, useEffect, useState } from 'react';
-import { Database, Globe, Wifi, Save, Play, CheckCircle2, Loader2, Users, Trash2, KeyRound, Plus, ScrollText, RefreshCw, Cpu, Download, Upload, RotateCcw, XCircle } from 'lucide-react';
-import { fetchAudit, fetchMe, fetchUsers, createUser, updateUser, deleteUser, gatewayUrl, saveNorthbound, fetchNorthbound, rebirthNorthbound, fetchSystemInfo, testDbConnection, initDb, factoryReset, downloadConfigBackup, restoreConfigBackup, type AuditEntry, type ConsoleUser, type ManagedUser, type NorthboundConfig, type NorthboundStatus, type SystemInfo } from '../api';
+import {
+  Database, Globe, Wifi, Save, Play, CheckCircle2, Loader2, Users, Trash2, KeyRound, Plus,
+  ScrollText, RefreshCw, Cpu, Download, Upload, RotateCcw, XCircle, History, Unlock, Ban, ShieldCheck, LogOut, ArrowRight,
+} from 'lucide-react';
+import {
+  fetchAudit, fetchUsers, createUser, updateUser, unlockUser, deleteUser, fetchSessions, revokeSession,
+  fetchConfigVersions, rollbackConfigVersion, gatewayUrl, saveNorthbound, fetchNorthbound, rebirthNorthbound,
+  fetchSystemInfo, factoryReset, downloadConfigBackup, restoreConfigBackup,
+  type ActiveSession, type AuditEntry, type ConfigVersion, type ConsoleUser, type ManagedUser,
+  type NorthboundConfig, type NorthboundStatus, type SystemInfo,
+} from '../api';
 import { useI18n } from '../i18n';
+import { useAuth, ROLE_MIN_HINT } from '../auth';
 import { toast } from '../components/Toast';
+import { confirmDialog } from '../components/confirm';
 
 /**
  * 系统配置（FR-M9-06/07）：全部卡片接真实数据源——
@@ -11,35 +22,74 @@ import { toast } from '../components/Toast';
  * 无后端支撑的关系库/Redis/设备影子选项按 PRD 决策 D6/D7 收敛，不再展示假表单。
  */
 
-export default function SystemConfiguration(_props: { dbType?: string, setDbType?: (val: string) => void }) {
-  const [me, setMe] = useState<ConsoleUser | null>(null);
+export default function SystemConfiguration({ onNavigate }: { onNavigate?: (view: string) => void }) {
+  const { user: me, can } = useAuth();
+  const canEngineer = can('engineer');
+  const canAdmin = can('admin');
   const [users, setUsers] = useState<ManagedUser[]>([]);
+  const [sessions, setSessions] = useState<ActiveSession[]>([]);
+  const [versions, setVersions] = useState<ConfigVersion[]>([]);
+  const [versionsLoading, setVersionsLoading] = useState(false);
+  const [rollbackBusy, setRollbackBusy] = useState<number | null>(null);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [auditFilter, setAuditFilter] = useState('');
-  const [tab, setTab] = useState<'config' | 'users' | 'audit'>('config');
+  const [tab, setTab] = useState<'config' | 'versions' | 'users' | 'audit'>('config');
   const [newUser, setNewUser] = useState({ username: '', password: '', role: 'operator' as ConsoleUser['role'] });
   const [resetTarget, setResetTarget] = useState<string | null>(null);
   const [resetPw, setResetPw] = useState('');
   const [userBusy, setUserBusy] = useState(false);
   const [northbound, setNorthbound] = useState<NorthboundConfig | null>(null);
+  const [flushMsText, setFlushMsText] = useState('1000');
   const [nbStatus, setNbStatus] = useState<NorthboundStatus | null>(null);
   const [nbBusy, setNbBusy] = useState(false);
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
-  const [dbTesting, setDbTesting] = useState(false);
-  const [dbIniting, setDbIniting] = useState(false);
-  const [dbResult, setDbResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [resetConfirm, setResetConfirm] = useState('');
   const [resetBusy, setResetBusy] = useState(false);
   const [resetPurge, setResetPurge] = useState(false);
+  const nbLoadedRef = useRef(false);
   const { t } = useI18n();
+
+  const reloadNorthboundForm = (): void => {
+    nbLoadedRef.current = false;
+    fetchNorthbound()
+      .then((d) => {
+        setNbStatus(d.status);
+        nbLoadedRef.current = true;
+        setNorthbound(d.config);
+        setFlushMsText(String(d.config.dataFlushMs ?? 1000));
+      })
+      .catch(() => {});
+  };
+
+  const refreshUsersAndSessions = (): void => {
+    if (!canAdmin) return;
+    void fetchUsers().then(setUsers).catch(() => {});
+    void fetchSessions().then(setSessions).catch(() => {});
+  };
+
+  const loadVersions = (): void => {
+    if (!canEngineer) return;
+    setVersionsLoading(true);
+    fetchConfigVersions(50)
+      .then(setVersions)
+      .catch((e) => toast(e instanceof Error ? e.message : String(e), false))
+      .finally(() => setVersionsLoading(false));
+  };
+
   useEffect(() => {
-    fetchMe().then(async (u) => {
-      if (u?.role !== 'admin') return;
-      setMe(u);
-      setUsers(await fetchUsers().catch(() => []));
-    });
+    if (canAdmin) refreshUsersAndSessions();
     const loadNb = (): void => {
-      fetchNorthbound().then((d) => { setNorthbound(d.config); setNbStatus(d.status); }).catch(() => {});
+      fetchNorthbound()
+        .then((d) => {
+          setNbStatus(d.status);
+          // 仅首次加载初始化表单，后续 5s 轮询只刷新连接/队列运行态，绝不覆盖用户未保存编辑
+          if (!nbLoadedRef.current) {
+            nbLoadedRef.current = true;
+            setNorthbound(d.config);
+            setFlushMsText(String(d.config.dataFlushMs ?? 1000));
+          }
+        })
+        .catch(() => {});
     };
     loadNb();
     const timer = setInterval(loadNb, 5000);
@@ -50,18 +100,25 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
     loadInfo();
     const infoTimer = setInterval(loadInfo, 10000);
     return () => { clearInterval(timer); clearInterval(infoTimer); };
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canAdmin]);
+
+  useEffect(() => {
+    if (tab === 'versions' && canEngineer) loadVersions();
+    if (tab === 'users' && canAdmin) refreshUsersAndSessions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, canEngineer, canAdmin]);
 
   // 审计日志（admin）：进入审计 TAB 才加载并 15s 轮询
   useEffect(() => {
-    if (me?.role !== 'admin' || tab !== 'audit') return;
+    if (!canAdmin || tab !== 'audit') return;
     const load = (): void => {
       void fetchAudit().then(setAudit).catch(() => {});
     };
     load();
     const timer = setInterval(load, 15000);
     return () => clearInterval(timer);
-  }, [me?.role, tab]);
+  }, [canAdmin, tab]);
 
   // 带鉴权的文件下载（OpenAPI 文档 / 诊断包）
   const downloadFile = async (url: string, fallback: string): Promise<void> => {
@@ -74,26 +131,6 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
     a.download = m?.[1] ?? fallback;
     a.click();
     URL.revokeObjectURL(a.href);
-  };
-
-  const runDbTest = async (): Promise<void> => {
-    setDbTesting(true);
-    try {
-      const r = await testDbConnection();
-      setDbResult({ ok: r.ok, text: r.ok ? t('sys.db.testOk', { version: r.version ?? '', ms: r.latencyMs ?? 0 }) : t('sys.db.testFail', { error: r.error ?? '' }) });
-    } finally {
-      setDbTesting(false);
-    }
-  };
-
-  const runDbInit = async (): Promise<void> => {
-    setDbIniting(true);
-    try {
-      const r = await initDb();
-      setDbResult({ ok: r.ok, text: r.ok ? t('sys.db.initOk') : t('sys.db.testFail', { error: r.error ?? `code ${r.code}` }) });
-    } finally {
-      setDbIniting(false);
-    }
   };
 
   const runFactoryReset = async (): Promise<void> => {
@@ -111,6 +148,8 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
       else toast(t('sys.info.resetDone'));
       setResetConfirm('');
       setResetPurge(false);
+      reloadNorthboundForm();
+      fetchSystemInfo().then(setSysInfo).catch(() => {});
     } finally {
       setResetBusy(false);
     }
@@ -130,30 +169,60 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
       } else {
         toast(t('sys.info.restoreDone', { n: r.counts?.channels ?? 0 }));
       }
+      reloadNorthboundForm();
       fetchSystemInfo().then(setSysInfo).catch(() => {});
-      void refreshUsers();
+      refreshUsersAndSessions();
     } catch (e) {
       toast(`${t('sys.info.restoreFail')}: ${e instanceof Error ? e.message : String(e)}`, false);
     }
   };
 
+  const doRollbackVersion = async (v: ConfigVersion): Promise<void> => {
+    if (!canAdmin) return;
+    const ok = await confirmDialog({
+      title: `确认回滚到配置版本 v${v.version}？`,
+      message: `保存时间：${new Date(v.savedAt).toLocaleString()}（操作者：${v.actor || 'system'}）\n回滚会生成一个新的历史版本并立即热重载采集通道、告警与北向配置。`,
+      confirmText: '确认回滚',
+      danger: true,
+    });
+    if (!ok) return;
+    setRollbackBusy(v.version);
+    try {
+      const res = await rollbackConfigVersion(v.version);
+      toast(`已回滚至版本 v${v.version}（通道 ${res.counts?.channels ?? 0} 个，位号 ${res.counts?.tags ?? 0} 个）`);
+      reloadNorthboundForm();
+      fetchSystemInfo().then(setSysInfo).catch(() => {});
+      loadVersions();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '配置回滚失败', false);
+    } finally {
+      setRollbackBusy(null);
+    }
+  };
+
   const saveNorthboundCfg = async (): Promise<void> => {
-    if (!northbound) return;
+    if (!northbound || !canEngineer) return;
+    const ms = Number(flushMsText);
+    if (!Number.isFinite(ms) || ms < 100) {
+      toast('批量刷新周期须为 ≥ 100ms 的有效数字', false);
+      return;
+    }
     setNbBusy(true);
     try {
-      const d = await saveNorthbound(northbound);
+      const d = await saveNorthbound({ ...northbound, dataFlushMs: Math.round(ms) });
       setNorthbound(d.config);
+      setFlushMsText(String(d.config.dataFlushMs ?? 1000));
       setNbStatus(d.status);
       toast(t('sys.nb.saved'));
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), false);
     } finally {
       setNbBusy(false);
     }
   };
 
-  // ===== 用户管理（admin）：新建/重置密码 → 该用户下次登录强制改密 =====
-  const refreshUsers = (): void => {
-    void fetchUsers().then(setUsers).catch(() => {});
-  };
+  // ===== 用户与会话管理（admin）=====
+  const refreshUsers = (): void => { refreshUsersAndSessions(); };
   const apiError = async (res: Response): Promise<string> => {
     return ((await res.json().catch(() => ({}))) as { error?: string }).error ?? t('sys.users.failed');
   };
@@ -162,6 +231,34 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
     if (!res.ok) { toast(await apiError(res), false); refreshUsers(); return; }
     toast(t('sys.users.saved'));
     refreshUsers();
+  };
+  const toggleUserDisabled = async (u: ManagedUser): Promise<void> => {
+    const nextDisabled = !u.disabled;
+    const res = await updateUser(u.id, { disabled: nextDisabled });
+    if (!res.ok) { toast(await apiError(res), false); refreshUsers(); return; }
+    toast(nextDisabled ? `已禁用账号 ${u.username}` : `已启用账号 ${u.username}`);
+    refreshUsers();
+  };
+  const doUnlockUser = async (u: ManagedUser): Promise<void> => {
+    const res = await unlockUser(u.id);
+    if (!res.ok) { toast(await apiError(res), false); return; }
+    toast(`已解锁账号 ${u.username}`);
+    refreshUsers();
+  };
+  const doRevokeSession = async (s: ActiveSession): Promise<void> => {
+    const ok = await confirmDialog({
+      title: `确认强制下线会话 ${s.username} (${s.clientIp || 'local'})？`,
+      danger: true,
+      confirmText: '踢出下线',
+    });
+    if (!ok) return;
+    try {
+      await revokeSession(s.id);
+      toast(`已踢出 ${s.username} 的在线会话`);
+      refreshUsersAndSessions();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), false);
+    }
   };
   const applyReset = async (u: ManagedUser): Promise<void> => {
     const res = await updateUser(u.id, { password: resetPw });
@@ -224,7 +321,7 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
         </div>
       </div>
 
-      {/* TAB：系统配置 / 用户管理 / 审计日志（admin） */}
+      {/* TAB：系统配置 / 配置版本(engineer+) / 用户与会话(admin) / 审计日志(admin) */}
       <div className="flex gap-1 border-b border-slate-200">
         <button
           onClick={() => setTab('config')}
@@ -234,7 +331,17 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
         >
           {t('sys.title')}
         </button>
-        {me?.role === 'admin' && (
+        {canEngineer && (
+          <button
+            onClick={() => setTab('versions')}
+            className={`px-4 py-2 text-sm font-bold border-b-2 -mb-px transition-colors ${
+              tab === 'versions' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-400 hover:text-slate-600'
+            }`}
+          >
+            配置版本
+          </button>
+        )}
+        {canAdmin && (
           <button
             onClick={() => setTab('users')}
             className={`px-4 py-2 text-sm font-bold border-b-2 -mb-px transition-colors ${
@@ -244,7 +351,7 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
             {t('sys.users.title')}
           </button>
         )}
-        {me?.role === 'admin' && (
+        {canAdmin && (
           <button
             onClick={() => setTab('audit')}
             className={`px-4 py-2 text-sm font-bold border-b-2 -mb-px transition-colors ${
@@ -278,7 +385,9 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
               <div className="grid grid-cols-2 gap-3 text-sm">
                 <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-md">
                   <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">{t('sys.api.realPort')}</div>
-                  <div className="font-mono font-semibold text-slate-800">{sysInfo ? `:${sysInfo.port}` : '—'}</div>
+                  <div className="font-mono font-semibold text-slate-800">
+                    {sysInfo?.port ? `:${sysInfo.port}` : location.port ? `:${location.port}` : '—'}
+                  </div>
                 </div>
                 <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-md">
                   <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">{t('sys.api.authMode')}</div>
@@ -319,8 +428,10 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
                 </div>
               </div>
               <button
+                disabled={!canEngineer}
+                title={!canEngineer ? ROLE_MIN_HINT.engineer : undefined}
                 onClick={() => setNorthbound((n) => (n ? { ...n, enabled: !n.enabled } : n))}
-                className={`px-2.5 py-1 rounded-md text-xs font-bold border ${
+                className={`px-2.5 py-1 rounded-md text-xs font-bold border whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
                   northbound?.enabled ? 'bg-emerald-50 text-emerald-700 border-emerald-300' : 'bg-slate-100 text-slate-500 border-slate-200'
                 }`}
               >
@@ -355,6 +466,35 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
                       className="w-full px-3 py-2 border border-slate-300 rounded-md text-sm font-mono"
                     />
                   </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t('sys.nb.username')}</label>
+                    <input
+                      value={northbound.username ?? ''}
+                      onChange={(e) => setNorthbound({ ...northbound, username: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-md text-sm font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t('sys.nb.password')}</label>
+                    <input
+                      type="password"
+                      value={northbound.password ?? ''}
+                      placeholder={northbound.passwordSet ? t('sys.nb.passwordSet') : ''}
+                      onChange={(e) => setNorthbound({ ...northbound, password: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-md text-sm font-mono"
+                    />
+                  </div>
+                  <div className="col-span-2">
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">{t('sys.nb.flushMs')}</label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      disabled={!canEngineer}
+                      value={flushMsText}
+                      onChange={(e) => setFlushMsText(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-md text-sm font-mono disabled:bg-slate-50"
+                    />
+                  </div>
                 </div>
                 <div className="flex items-center justify-between pt-1">
                   <span className="text-[11px] text-slate-400 font-mono">
@@ -367,15 +507,18 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
                   </span>
                   <div className="flex items-center gap-2">
                     <button
-                      onClick={() => void rebirthNorthbound().then(() => toast(t('sys.nb.rebirthToast')))}
-                      className="px-3 py-1.5 text-xs font-bold text-slate-600 bg-white border border-slate-300 rounded-md hover:bg-slate-50"
+                      disabled={!canEngineer}
+                      title={!canEngineer ? ROLE_MIN_HINT.engineer : undefined}
+                      onClick={() => void rebirthNorthbound().then(() => toast(t('sys.nb.rebirthToast'))).catch((e) => toast(e instanceof Error ? e.message : String(e), false))}
+                      className="px-3 py-1.5 text-xs font-bold text-slate-600 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       REBIRTH
                     </button>
                     <button
                       onClick={() => void saveNorthboundCfg()}
-                      disabled={nbBusy}
-                      className="flex items-center px-3.5 py-1.5 bg-indigo-600 text-white text-xs font-bold rounded-md hover:bg-indigo-700 disabled:opacity-60"
+                      disabled={nbBusy || !canEngineer}
+                      title={!canEngineer ? ROLE_MIN_HINT.engineer : undefined}
+                      className="flex items-center px-3.5 py-1.5 bg-indigo-600 text-white text-xs font-bold rounded-md hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       {nbBusy ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : <Save className="w-3.5 h-3.5 mr-1.5" />} {t('sys.nb.saveApply')}
                     </button>
@@ -388,76 +531,57 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
 
         {/* Right Column */}
         <div className="space-y-6">
-          {/* TDengine 存储（决策 D6 锁定默认）：真实连接状态 + 实测/建库 */}
+          {/* 时序数据库摘要卡：完整连接/多库路由/Outbox/留存管理已独立为左侧「数据库」菜单 */}
           <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden h-fit">
             <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
               <div className="flex items-center gap-3">
                 <div className="p-2 bg-emerald-100 text-emerald-600 rounded-lg"><Database className="w-5 h-5" /></div>
-                <h3 className="font-bold text-slate-800">{t('sys.db.title')}</h3>
+                <div>
+                  <h3 className="font-bold text-slate-800">{t('sys.db.title')}</h3>
+                  <p className="text-[11px] text-slate-500">
+                    {t('sys.db.sinksSummary', {
+                      online: sysInfo?.storage.sinksOnline ?? (storageOk ? 1 : 0),
+                      total: sysInfo?.storage.sinksTotal ?? 1,
+                      queued: sysInfo?.storage.queued ?? 0,
+                    })}
+                  </p>
+                </div>
               </div>
-              <div className={`flex items-center gap-2 text-xs font-medium px-2 py-1 rounded-full border ${
-                storageOk ? 'text-emerald-600 bg-emerald-50 border-emerald-200' : 'text-rose-600 bg-rose-50 border-rose-200'
+              <div className={`flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full border ${
+                (sysInfo?.storage.sinksOnline ?? 0) > 0 || storageOk
+                  ? 'text-emerald-600 bg-emerald-50 border-emerald-200'
+                  : 'text-rose-600 bg-rose-50 border-rose-200'
               }`}>
-                {storageOk ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
-                {storageOk ? t('sys.db.connected') : t('sys.db.disconnected')}
+                {(sysInfo?.storage.sinksOnline ?? 0) > 0 || storageOk ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
+                {(sysInfo?.storage.sinksOnline ?? 0) > 0 || storageOk ? t('sys.db.connected') : t('sys.db.disconnected')}
               </div>
             </div>
 
-            <div className="p-6 space-y-4">
-              <div className="text-xs text-slate-500">{t('sys.db.desc')}</div>
-
-              <div className="grid grid-cols-3 gap-3 text-sm">
-                <div className="col-span-2 px-3 py-2 bg-slate-50 border border-slate-200 rounded-md">
-                  <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">{t('sys.db.restEndpoint')}</div>
-                  <div className="font-mono font-semibold text-slate-800 truncate" title={sysInfo?.storage.url}>{sysInfo?.storage.url || '—'}</div>
+            <div className="p-5 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-5 text-xs">
+                <div>
+                  <div className="text-[10px] font-bold text-slate-400 uppercase">{t('sys.db.written')}</div>
+                  <div className="font-mono font-bold text-emerald-700 text-sm mt-0.5">{(sysInfo?.storage.written ?? 0).toLocaleString()}</div>
                 </div>
-                <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-md">
-                  <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">{t('sys.db.name')}</div>
-                  <div className="font-mono font-semibold text-slate-800">{sysInfo?.storage.db ?? '—'}</div>
+                <div>
+                  <div className="text-[10px] font-bold text-slate-400 uppercase">{t('sys.db.queued')}</div>
+                  <div className="font-mono font-bold text-slate-700 text-sm mt-0.5">{(sysInfo?.storage.queued ?? 0).toLocaleString()}</div>
                 </div>
-              </div>
-
-              {/* #存储优化：管道运行计数（写入/排队/丢弃） */}
-              <div className="grid grid-cols-3 gap-3 text-xs">
-                <div className="px-3 py-2 bg-emerald-50/60 border border-emerald-100 rounded-md">
-                  <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">{t('sys.db.written')}</div>
-                  <div className="font-mono font-bold text-emerald-700">{(sysInfo?.storage.written ?? 0).toLocaleString()}</div>
-                </div>
-                <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-md">
-                  <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">{t('sys.db.queued')}</div>
-                  <div className="font-mono font-bold text-slate-700">{sysInfo?.storage.queued ?? 0}</div>
-                </div>
-                <div className={`px-3 py-2 rounded-md border ${(sysInfo?.storage.dropped ?? 0) > 0 ? 'bg-rose-50 border-rose-200' : 'bg-slate-50 border-slate-200'}`}>
-                  <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">{t('sys.db.dropped')}</div>
-                  <div className={`font-mono font-bold ${(sysInfo?.storage.dropped ?? 0) > 0 ? 'text-rose-700' : 'text-slate-700'}`}>{sysInfo?.storage.dropped ?? 0}</div>
+                <div>
+                  <div className="text-[10px] font-bold text-slate-400 uppercase">{t('sys.db.dropped')}</div>
+                  <div className={`font-mono font-bold text-sm mt-0.5 ${(sysInfo?.storage.dropped ?? 0) > 0 ? 'text-rose-700' : 'text-slate-700'}`}>
+                    {(sysInfo?.storage.dropped ?? 0).toLocaleString()}
+                  </div>
                 </div>
               </div>
-
-              {dbResult && (
-                <div className={`px-3 py-2 rounded-md text-xs font-medium border ${
-                  dbResult.ok ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-rose-50 text-rose-700 border-rose-200'
-                }`}>
-                  {dbResult.text}
-                </div>
-              )}
-
-              <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-100">
-                <button
-                  onClick={() => void runDbTest()}
-                  disabled={dbTesting}
-                  className="px-4 py-2 text-sm font-semibold text-slate-600 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors flex items-center gap-2 shadow-sm disabled:opacity-60"
-                >
-                  {dbTesting ? <Loader2 className="w-4 h-4 animate-spin text-emerald-600" /> : <Play className="w-4 h-4 text-emerald-600" />}
-                  {t('sys.db.testConn')}
-                </button>
-                <button
-                  onClick={() => void runDbInit()}
-                  disabled={dbIniting}
-                  className="px-4 py-2 text-sm font-semibold text-slate-600 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors shadow-sm disabled:opacity-60"
-                >
-                  {dbIniting ? t('sys.db.creating') : t('sys.db.createDb')}
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate?.('databases')}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold rounded-md bg-indigo-600 text-white hover:bg-indigo-700 transition-colors shadow-sm"
+              >
+                {t('sys.db.manageBtn')}
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
             </div>
           </div>
 
@@ -484,7 +608,9 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
                 </div>
                 <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-md">
                   <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">{t('sys.info.runtime')}</div>
-                  <div className="font-mono font-semibold text-slate-800">{sysInfo ? `Node ${sysInfo.node}` : '—'}</div>
+                  <div className="font-mono font-semibold text-slate-800">
+                    {sysInfo ? (sysInfo.goVersion || (sysInfo.node ? `Node ${sysInfo.node}` : '—')) : '—'}
+                  </div>
                 </div>
                 <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-md">
                   <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">{t('sys.info.platform')}</div>
@@ -585,9 +711,73 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
       </div>
       )}
 
-      {/* 用户管理（admin）：新建 / 重置密码 → 下次登录强制改密（FR-M10-02） */}
-      {tab === 'users' && me?.role === 'admin' && (
-        <div className="max-w-3xl">
+      {/* 配置版本历史与回滚（engineer 可查，admin 可回滚） */}
+      {tab === 'versions' && canEngineer && (
+        <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <div className="p-2 bg-indigo-100 text-indigo-600 rounded-lg"><History className="w-5 h-5" /></div>
+              <div>
+                <h3 className="font-bold text-slate-800">配置版本历史与回滚</h3>
+                <p className="text-[11px] text-slate-400">每次配置变更均自动归档至 SQLite（最多保留 200 版），支持管理员一键回滚并热重载</p>
+              </div>
+            </div>
+            <button
+              onClick={loadVersions}
+              disabled={versionsLoading}
+              className="flex items-center px-2.5 py-1.5 text-xs font-bold text-slate-600 bg-white border border-slate-300 rounded-md hover:bg-slate-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 mr-1 ${versionsLoading ? 'animate-spin' : ''}`} /> 刷新
+            </button>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="bg-slate-50/70 text-slate-500 text-[10px] uppercase font-bold border-b border-slate-200">
+                  <th className="px-6 py-2.5">版本</th>
+                  <th className="px-6 py-2.5">保存时间</th>
+                  <th className="px-6 py-2.5">变更来源 / 操作者</th>
+                  <th className="px-6 py-2.5">SHA256 摘要</th>
+                  <th className="px-6 py-2.5 text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {versions.map((v, idx) => (
+                  <tr key={v.version} className="hover:bg-slate-50/80">
+                    <td className="px-6 py-3 font-mono font-bold text-slate-800">
+                      v{v.version}
+                      {idx === 0 && (
+                        <span className="ml-2 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px]">当前</span>
+                      )}
+                    </td>
+                    <td className="px-6 py-3 font-mono text-slate-500">{new Date(v.savedAt).toLocaleString()}</td>
+                    <td className="px-6 py-3 font-mono text-slate-700">{v.actor || 'system'}</td>
+                    <td className="px-6 py-3 font-mono text-slate-400" title={v.sha256}>{v.sha256.slice(0, 12)}</td>
+                    <td className="px-6 py-3 text-right">
+                      <button
+                        disabled={idx === 0 || !canAdmin || rollbackBusy !== null}
+                        title={!canAdmin ? ROLE_MIN_HINT.admin : idx === 0 ? '已是当前生效版本' : '回滚至此版本'}
+                        onClick={() => void doRollbackVersion(v)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-md hover:bg-indigo-100 disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        {rollbackBusy === v.version ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3" />}
+                        回滚至此版
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {!versionsLoading && versions.length === 0 && (
+                  <tr><td colSpan={5} className="px-6 py-8 text-center text-slate-400">暂无配置版本记录</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* 用户与在线会话管理（admin） */}
+      {tab === 'users' && canAdmin && (
+        <div className="space-y-6 max-w-4xl">
           <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden h-fit">
             <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
               <div className="flex items-center gap-3">
@@ -601,10 +791,13 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
             <div className="p-6 space-y-2">
               {users.map((u) => (
                 <div key={u.id} className="border border-slate-200 rounded-lg divide-y divide-slate-100">
-                  <div className="flex items-center gap-2.5 px-3 py-2.5">
+                  <div className="flex items-center gap-2 px-3 py-2.5 flex-wrap">
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <span className="text-sm font-bold text-slate-800 truncate">{u.username}</span>
+                        <span className={`text-sm font-bold truncate ${u.disabled ? 'text-slate-400 line-through' : 'text-slate-800'}`}>{u.username}</span>
+                        {u.disabled && (
+                          <span className="shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">已禁用</span>
+                        )}
                         {u.mustChangePassword && (
                           <span className="shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
                             {t('sys.users.mustBadge')}
@@ -617,14 +810,32 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
                     </div>
                     <select
                       value={u.role}
+                      disabled={u.id === me.id}
                       onChange={(e) => void changeUserRole(u, e.target.value as ConsoleUser['role'])}
-                      className="shrink-0 px-2 py-1.5 border border-slate-300 rounded-md text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                      className="shrink-0 px-2 py-1.5 border border-slate-300 rounded-md text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 disabled:bg-slate-50"
                     >
                       <option value="admin">{t('role.admin')}</option>
                       <option value="engineer">{t('role.engineer')}</option>
                       <option value="operator">{t('role.operator')}</option>
                       <option value="viewer">{t('role.viewer')}</option>
                     </select>
+                    <button
+                      onClick={() => void toggleUserDisabled(u)}
+                      disabled={u.id === me.id}
+                      title={u.id === me.id ? '不能禁用当前登录账号' : u.disabled ? '重新启用账号' : '禁用账号并踢下线'}
+                      className={`shrink-0 flex items-center px-2.5 py-1.5 text-xs font-bold border rounded-md disabled:opacity-40 disabled:cursor-not-allowed ${
+                        u.disabled ? 'text-emerald-700 bg-emerald-50 border-emerald-200 hover:bg-emerald-100' : 'text-amber-700 bg-white border-amber-200 hover:bg-amber-50'
+                      }`}
+                    >
+                      <Ban className="w-3.5 h-3.5 mr-1" /> {u.disabled ? '启用' : '禁用'}
+                    </button>
+                    <button
+                      onClick={() => void doUnlockUser(u)}
+                      title="清除登录失败锁定计数"
+                      className="shrink-0 flex items-center px-2.5 py-1.5 text-xs font-bold text-slate-600 bg-white border border-slate-300 rounded-md hover:bg-slate-50"
+                    >
+                      <Unlock className="w-3.5 h-3.5 mr-1" /> 解锁
+                    </button>
                     <button
                       onClick={() => { setResetTarget(resetTarget === u.id ? null : u.id); setResetPw(''); }}
                       className="shrink-0 flex items-center px-2.5 py-1.5 text-xs font-bold text-slate-600 bg-white border border-slate-300 rounded-md hover:bg-slate-50"
@@ -706,11 +917,59 @@ export default function SystemConfiguration(_props: { dbType?: string, setDbType
               </div>
             </div>
           </div>
+
+          {/* 活跃会话列表与踢出下线 */}
+          <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50">
+              <div className="flex items-center gap-3">
+                <div className="p-2 bg-emerald-100 text-emerald-600 rounded-lg"><ShieldCheck className="w-5 h-5" /></div>
+                <div>
+                  <h3 className="font-bold text-slate-800">在线会话管理 ({sessions.length})</h3>
+                  <p className="text-[11px] text-slate-400">查看当前活跃登录会话并支持强制踢出下线</p>
+                </div>
+              </div>
+              <button
+                onClick={refreshUsersAndSessions}
+                className="flex items-center px-2.5 py-1.5 text-xs font-bold text-slate-600 bg-white border border-slate-300 rounded-md hover:bg-slate-50"
+              >
+                <RefreshCw className="w-3.5 h-3.5 mr-1" /> 刷新
+              </button>
+            </div>
+            <div className="divide-y divide-slate-100">
+              {sessions.map((s) => (
+                <div key={s.id} className="px-6 py-3 flex items-center gap-3 text-xs">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-slate-800">{s.username}</span>
+                      <span className="font-mono text-slate-500">{s.clientIp || 'loopback'}</span>
+                      {s.current && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">当前会话</span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                      最近活跃：{new Date(s.lastSeenAt).toLocaleString()} · {s.userAgent || 'API Client'}
+                    </div>
+                  </div>
+                  <button
+                    disabled={s.current}
+                    title={s.current ? '请使用右上角退出当前会话' : '强制踢出该会话'}
+                    onClick={() => void doRevokeSession(s)}
+                    className="shrink-0 flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-rose-600 bg-white border border-rose-200 rounded-md hover:bg-rose-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <LogOut className="w-3 h-3" /> 踢出
+                  </button>
+                </div>
+              ))}
+              {sessions.length === 0 && (
+                <div className="px-6 py-6 text-center text-xs text-slate-400">暂无在线会话</div>
+              )}
+            </div>
+          </div>
         </div>
       )}
 
       {/* 审计日志（FR-M10-03，admin）：配置变更/写操作/下发/登录全量留痕 */}
-      {tab === 'audit' && me?.role === 'admin' && (
+      {tab === 'audit' && canAdmin && (
         <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center gap-3 justify-between bg-slate-50">
             <div className="flex items-center gap-3">

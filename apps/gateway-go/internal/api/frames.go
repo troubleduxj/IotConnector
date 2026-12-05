@@ -7,14 +7,10 @@ import (
 	"github.com/factorybridge/iotconnector/gateway-go/internal/acquisition"
 )
 
-// channelFrames 返回通道最近的收发报文（FR-M2-20）。?limit=1..200（默认 100），?dir=TX|RX，?clear=1 先清空。
-// 报文可能含设备数据，要求 operator；清空属于写操作，同样要求 operator（路由级已校验）。
+// channelFrames 返回通道最近的收发报文（只读，不修改状态）。?limit=1..200（默认 100），?dir=TX|RX。
 func (s *Server) channelFrames(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("channelID")
 	q := r.URL.Query()
-	if q.Get("clear") == "1" {
-		acquisition.ClearFrames(id)
-	}
 	limit := 100
 	if value, err := strconv.Atoi(q.Get("limit")); err == nil && value > 0 {
 		limit = min(value, 200)
@@ -24,6 +20,14 @@ func (s *Server) channelFrames(w http.ResponseWriter, r *http.Request) {
 		dir = ""
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "frames": acquisition.Frames(id, limit, dir)})
+}
+
+// clearChannelFrames 清空指定通道的捕获报文（DELETE 语义，要求 operator）。
+func (s *Server) clearChannelFrames(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("channelID")
+	acquisition.ClearFrames(id)
+	s.recordAudit(r, actor(r), "channel.frames.clear", id, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "frames": []acquisition.Frame{}})
 }
 
 func notImplemented(w http.ResponseWriter) {

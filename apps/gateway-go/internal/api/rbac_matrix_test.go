@@ -32,17 +32,53 @@ var expectedRoutePolicy = map[string]string{
 	"GET /api/channels/{channelID}/driver": "operator",
 	"PUT /api/channels/{channelID}/driver": "admin",
 	"DELETE /api/channels/{channelID}":     "admin",
-	"POST /api/channels/{channelID}/test":  "engineer",
+	"POST /api/channels/{channelID}/test":             "engineer",
+	"POST /api/channels/{channelID}/rdb/introspect":   "engineer",
+	"GET /api/channels/{channelID}/rdb/cursor":        "viewer",
+	"POST /api/channels/{channelID}/rdb/cursor/reset": "admin",
+	"POST /api/channels/{channelID}/http/probe":        "engineer",
+	"GET /api/channels/{channelID}/http/cursor":        "viewer",
+	"POST /api/channels/{channelID}/http/cursor/reset": "admin",
+	"POST /api/ingest/http/{channelID}":                "public", // 通道级 ingestToken 独立鉴权
+	"POST /api/channels/{channelID}/opcua/endpoints":   "engineer",
+	"POST /api/channels/{channelID}/opcua/browse":      "engineer",
+	"GET /api/system/opcua-cert":                       "engineer",
+	"POST /api/tags/batch":                             "engineer",
+	"PUT /api/tags/batch":                              "engineer",
+	"POST /api/tags/batch-delete":                      "engineer",
+	"GET /api/templates":                               "viewer",
+	"POST /api/templates":                              "engineer",
+	"PUT /api/templates/{templateID}":                  "engineer",
+	"DELETE /api/templates/{templateID}":               "engineer",
+	"POST /api/channels/{channelID}/save-template":     "engineer",
+	"POST /api/templates/{templateID}/apply":           "engineer",
 	"GET /api/channels/{channelID}/export": "engineer",
 	"POST /api/channels/import":            "engineer",
-	"GET /api/channels/{channelID}/frames": "operator",
-	"GET /api/northbound":                  "viewer",
+	"GET /api/channels/{channelID}/frames":           "operator",
+	"DELETE /api/channels/{channelID}/frames":        "operator",
+	"GET /api/config/versions":                       "engineer",
+	"POST /api/config/versions/{version}/rollback":   "admin",
+	"GET /api/northbound":                            "viewer",
 	"PUT /api/northbound":                  "engineer",
 	"POST /api/northbound/rebirth":         "engineer",
 	"GET /api/users":                       "admin",
 	"GET /api/audit":                       "admin",
-	"POST /api/system/db-test":             "engineer",
-	"POST /api/system/db-init":             "engineer",
+	"POST /api/system/db-test":                     "engineer",
+	"POST /api/system/db-init":                     "engineer",
+	"GET /api/databases/drivers":                   "viewer",
+	"GET /api/databases":                           "viewer",
+	"POST /api/databases":                          "admin",
+	"POST /api/databases/test":                     "engineer",
+	"PUT /api/databases/{sinkID}":                  "admin",
+	"DELETE /api/databases/{sinkID}":               "admin",
+	"POST /api/databases/{sinkID}/test":            "engineer",
+	"POST /api/databases/{sinkID}/init":            "admin",
+	"GET /api/databases/{sinkID}/schema":           "viewer",
+	"PUT /api/databases/{sinkID}/retention":        "admin",
+	"GET /api/databases/{sinkID}/outbox":           "viewer",
+	"POST /api/databases/{sinkID}/outbox/flush":    "operator",
+	"POST /api/databases/{sinkID}/outbox/purge":    "admin",
+	"POST /api/databases/{sinkID}/query":           "engineer",
 	"GET /api/system/config-backup":        "admin",
 	"POST /api/system/config-restore":      "admin",
 	"POST /api/system/factory-reset":       "admin",
@@ -63,9 +99,11 @@ func policyName(a access) string {
 // TestRoutePoliciesMatchContract 对照 expectedRoutePolicy 检查已列出路由的角色，
 // 并列出所有路由及其角色，便于审阅（go test -v -run RoutePolicies）。
 func TestRoutePoliciesMatchContract(t *testing.T) {
-	NewServerWithOptions(config.Config{}, acquisition.NewEngine(nil, nil, nil), SecurityOptions{}).Handler()
+	server := NewServerWithOptions(config.Config{}, acquisition.NewEngine(nil, nil, nil), SecurityOptions{})
+	_ = server.Handler()
+	policies := server.RoutePolicies()
 	for pattern, want := range expectedRoutePolicy {
-		a, ok := routePolicies[pattern]
+		a, ok := policies[pattern]
 		if !ok {
 			t.Errorf("contract lists %q but no such route is registered", pattern)
 			continue
@@ -74,13 +112,13 @@ func TestRoutePoliciesMatchContract(t *testing.T) {
 			t.Errorf("%s: policy %s, contract says %s", pattern, got, want)
 		}
 	}
-	patterns := make([]string, 0, len(routePolicies))
-	for pattern := range routePolicies {
+	patterns := make([]string, 0, len(policies))
+	for pattern := range policies {
 		patterns = append(patterns, pattern)
 	}
 	sort.Strings(patterns)
 	for _, pattern := range patterns {
-		t.Logf("%-10s %s", policyName(routePolicies[pattern]), pattern)
+		t.Logf("%-10s %s", policyName(policies[pattern]), pattern)
 	}
 }
 
@@ -113,21 +151,23 @@ func TestFullRBACMatrix(t *testing.T) {
 	tokens[RoleEngineer] = login(t, handler, "eng", "engineer-pass")
 	roles := []Role{RoleViewer, RoleOperator, RoleEngineer, RoleAdmin}
 
-	patterns := make([]string, 0, len(routePolicies))
-	for pattern := range routePolicies {
+	policies := server.RoutePolicies()
+	patterns := make([]string, 0, len(policies))
+	for pattern := range policies {
 		patterns = append(patterns, pattern)
 	}
 	sort.Strings(patterns)
 
 	checked := 0
 	for _, pattern := range patterns {
-		a := routePolicies[pattern]
+		a := policies[pattern]
 		if a.public {
 			continue
 		}
 		method, path, _ := strings.Cut(pattern, " ")
 		// 会改动服务器状态、影响后续用例的接口：只测被拒的一侧（被拒时处理函数不会执行）。
 		destructive := strings.Contains(path, "factory-reset") || strings.Contains(path, "config-restore") ||
+			strings.Contains(path, "/rollback") ||
 			strings.HasSuffix(path, "/logout") || strings.Contains(path, "/sessions")
 		for _, role := range roles {
 			allowed := roleAtLeastForTest(role, a.role)

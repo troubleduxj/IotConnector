@@ -46,20 +46,22 @@ func TestNoRouteBypassesPolicy(t *testing.T) {
 func TestEveryRouteHasDeclaredPolicy(t *testing.T) {
 	server := NewServerWithOptions(config.Config{}, acquisition.NewEngine(nil, nil, nil), SecurityOptions{})
 	_ = server.Handler()
-	if len(routePolicies) < 60 {
-		t.Fatalf("only %d routes registered through route(); expected the full API", len(routePolicies))
+	policies := server.RoutePolicies()
+	if len(policies) < 60 {
+		t.Fatalf("only %d routes registered through route(); expected the full API", len(policies))
 	}
 	publicRoutes := []string{}
-	for pattern, a := range routePolicies {
+	for pattern, a := range policies {
 		if a.public {
 			publicRoutes = append(publicRoutes, pattern)
 		}
 	}
 	// 公开路由必须是这个固定集合：任何新增的公开路由都要在这里显式登记并说明理由。
 	allowed := map[string]bool{
-		"GET /api/health":      true, // 探活，只返回计数
-		"POST /api/auth/login": true,
-		"GET /ws":              true, // 握手内自行鉴权（浏览器不能给 WebSocket 设 Authorization 头）
+		"GET /api/health":                   true, // 探活，只返回计数
+		"POST /api/auth/login":              true,
+		"GET /ws":                           true, // 握手内自行鉴权（浏览器不能给 WebSocket 设 Authorization 头）
+		"POST /api/ingest/http/{channelID}": true, // 南向 Webhook 推送入站，按通道独立 ingestToken 鉴权（与控制台会话隔离）
 	}
 	for _, pattern := range publicRoutes {
 		if !allowed[pattern] {
@@ -71,7 +73,7 @@ func TestEveryRouteHasDeclaredPolicy(t *testing.T) {
 func TestUnauthenticatedRequestsAreRejectedEverywhere(t *testing.T) {
 	server := NewServerWithOptions(config.Config{}, acquisition.NewEngine(nil, nil, nil), SecurityOptions{})
 	handler := server.Handler()
-	for pattern, a := range routePolicies {
+	for pattern, a := range server.RoutePolicies() {
 		if a.public {
 			continue
 		}

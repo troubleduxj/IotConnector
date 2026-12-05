@@ -15,9 +15,10 @@ import (
 // 导出的文件可直接作为 config.json，或经控制台"恢复配置"导入。
 func cmdConfig(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(stdout, "用法：factorybridge config <list|export> [参数]")
-		fmt.Fprintln(stdout, "  list   [--limit 20]                     列出最近的配置版本")
-		fmt.Fprintln(stdout, "  export [--version N] [--out 文件]       导出指定版本（默认最新），不指定 --out 时输出到标准输出")
+		fmt.Fprintln(stdout, "用法：factorybridge config <list|export|rollback> [参数]")
+		fmt.Fprintln(stdout, "  list     [--limit 20]                   列出最近的配置版本")
+		fmt.Fprintln(stdout, "  export   [--version N] [--out 文件]     导出指定版本（默认最新），不指定 --out 时输出到标准输出")
+		fmt.Fprintln(stdout, "  rollback --version N                    将配置回滚到指定历史版本并更新 config.json")
 		fmt.Fprintln(stdout, "通用参数：--data-dir 数据目录")
 		if len(args) == 0 {
 			return exitUsage
@@ -26,7 +27,7 @@ func cmdConfig(args []string, stdout, stderr io.Writer) int {
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
-	case "list", "export":
+	case "list", "export", "rollback":
 	default:
 		fmt.Fprintf(stderr, "未知子命令 config %s\n", sub)
 		return exitUsage
@@ -70,6 +71,20 @@ func cmdConfig(args []string, stdout, stderr io.Writer) int {
 		for _, v := range versions {
 			fmt.Fprintf(stdout, "%-8d %-20s %-20s %s\n", v.Version, v.SavedAt.Format("2006-01-02 15:04:05"), v.Actor, v.SHA256[:12])
 		}
+		return exitOK
+	}
+
+	if sub == "rollback" {
+		if *version <= 0 {
+			fmt.Fprintln(stderr, "rollback 需要指定 --version N")
+			return exitUsage
+		}
+		cfg, err := store.Rollback(ctx, *version, "cli")
+		if err != nil {
+			fmt.Fprintf(stderr, "回滚配置失败：%v\n", err)
+			return exitError
+		}
+		fmt.Fprintf(stdout, "已回滚到版本 %d（通道 %d 个，位号 %d 个）\n", *version, len(cfg.Channels), len(cfg.Tags))
 		return exitOK
 	}
 

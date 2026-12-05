@@ -142,8 +142,8 @@ func (s *Store) SetReported(tagID string, value any, quality string, ts int64) {
 	s.mu.Lock()
 	previous, existed := s.reported[tagID]
 	s.reported[tagID] = Reported{Value: value, Quality: quality, TS: ts}
-	changed := !existed || !reflect.DeepEqual(previous, s.reported[tagID])
-	// 值、质量码、时间戳都没变时不写库：采样周期内重复上报同一快照很常见
+	// 仅当实际值或质量码变化时落盘和通知北向；时间戳每次轮询都会递增，不作为变化依据
+	changed := !existed || previous.Quality != quality || !reflect.DeepEqual(previous.Value, value)
 	if changed {
 		s.changedLocked(tagID)
 	}

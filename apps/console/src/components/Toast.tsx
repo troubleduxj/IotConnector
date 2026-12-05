@@ -34,11 +34,11 @@ export function Toaster(): React.JSX.Element {
   if (items.length === 0) return <></>;
 
   return (
-    <div className="fixed top-5 right-5 z-[60] space-y-2">
+    <div className="fixed top-5 right-5 z-[60] space-y-2" role="status" aria-live="polite" aria-atomic="true">
       {items.map((item) => (
         <div
           key={item.id}
-          className="bg-slate-900 text-white text-xs font-semibold px-4 py-2.5 rounded-lg shadow-xl border border-slate-700 flex items-center gap-2 max-w-sm"
+          className="bg-slate-900 dark:bg-slate-800 text-white text-xs font-semibold px-4 py-2.5 rounded-lg shadow-xl border border-slate-700 flex items-center gap-2 max-w-sm"
         >
           {item.ok ? <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" /> : <XCircle className="w-4 h-4 text-rose-400 shrink-0" />}
           <span>{item.message}</span>

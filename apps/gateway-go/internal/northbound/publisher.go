@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,10 +20,27 @@ import (
 	"github.com/factorybridge/iotconnector/gateway-go/internal/db"
 )
 
+// Official Sparkplug B v1.0 DataType enum values (Eclipse Tahu sparkplug_b.proto).
+const (
+	spbInt8    = 1
+	spbInt16   = 2
+	spbInt32   = 3
+	spbInt64   = 4
+	spbUInt8   = 5
+	spbUInt16  = 6
+	spbUInt32  = 7
+	spbUInt64  = 8
+	spbFloat   = 9
+	spbDouble  = 10
+	spbBoolean = 11
+	spbString  = 12
+)
+
 type Config struct {
 	Enabled                                      bool
 	URL, Username, Password, GroupID, EdgeNodeID string
 	DataFlushMs                                  int
+	LegacyCmdTopic                               bool
 }
 type Status struct {
 	Connected     bool   `json:"connected"`
@@ -47,6 +65,12 @@ type Publisher struct {
 	status    Status
 	queue     []queuedMessage
 	OnCommand func(string, any) error
+
+	// Async per-channel batching buffer honoring Config.DataFlushMs.
+	pendingMu  sync.Mutex
+	pending    map[string]map[string]metric // channelID -> metricName -> latest metric
+	flushStop  context.CancelFunc
+	flushDone  chan struct{}
 }
 
 type model struct {
@@ -67,12 +91,21 @@ func ConfigFromRaw(root any) Config {
 		return fallback
 	}
 	enabled, _ := values["enabled"].(bool)
+	legacyCmd, _ := values["legacyCmdTopic"].(bool)
 	flush := 1000
 	if value, ok := values["dataFlushMs"].(float64); ok && value > 0 {
 		flush = int(value)
 	}
-	return Config{Enabled: enabled, URL: str("url", "mqtt://127.0.0.1:1883"), Username: str("username", ""), Password: str("password", ""),
-		GroupID: str("groupId", "Factory"), EdgeNodeID: str("edgeNodeId", "FB_Edge_GW01"), DataFlushMs: flush}
+	return Config{
+		Enabled:        enabled,
+		URL:            str("url", "mqtt://127.0.0.1:1883"),
+		Username:       str("username", ""),
+		Password:       str("password", ""),
+		GroupID:        str("groupId", "Factory"),
+		EdgeNodeID:     str("edgeNodeId", "FB_Edge_GW01"),
+		DataFlushMs:    flush,
+		LegacyCmdTopic: legacyCmd,
+	}
 }
 
 // TagByName 按名称查找当前点表中的位号，供 MQTT 下发命令使用。
@@ -100,7 +133,7 @@ func (p *Publisher) SetModel(channels []acquisition.Channel, tags []acquisition.
 }
 
 // Reconfigure 应用新的北向配置（C5），不需要重启网关。
-// 连接相关字段（地址、账号、组/节点 ID、启用）变化时断开并按新配置重连；否则只替换配置。
+// 连接相关字段（地址、账号、组/节点 ID、启用）变化时断开并按新配置重连；否则只替换配置并更新刷新周期。
 // 返回是否重连。
 func (p *Publisher) Reconfigure(cfg Config) bool {
 	p.reconfMu.Lock()
@@ -116,6 +149,9 @@ func (p *Publisher) Reconfigure(cfg Config) bool {
 	p.model.Store(&model{cfg: cfg, channels: old.channels, tags: old.tags})
 	if reconnect {
 		p.Start()
+	} else if old.cfg.DataFlushMs != cfg.DataFlushMs && cfg.Enabled {
+		p.stopFlushLoop()
+		p.startFlushLoop()
 	}
 	return reconnect
 }
@@ -136,7 +172,10 @@ type queuedMessage struct {
 }
 
 func New(cfg Config, stateFile string, channels []acquisition.Channel, tags []acquisition.Tag) *Publisher {
-	p := &Publisher{stateFile: stateFile}
+	p := &Publisher{
+		stateFile: stateFile,
+		pending:   make(map[string]map[string]metric),
+	}
 	p.model.Store(&model{cfg: cfg, channels: channels, tags: tags})
 	p.load()
 	return p
@@ -144,7 +183,10 @@ func New(cfg Config, stateFile string, channels []acquisition.Channel, tags []ac
 
 // NewDB 使用 SQLite 持久化队列与序号；库中无状态且存在旧 northbound.json 时导入一次并改名为 .migrated。
 func NewDB(cfg Config, database *db.DB, batch *db.Batch, legacyFile string, channels []acquisition.Channel, tags []acquisition.Tag) *Publisher {
-	p := &Publisher{state: batch}
+	p := &Publisher{
+		state:   batch,
+		pending: make(map[string]map[string]metric),
+	}
 	p.model.Store(&model{cfg: cfg, channels: channels, tags: tags})
 	var raw string
 	if database.QueryRow(`SELECT value FROM kv WHERE key = 'northbound.state'`).Scan(&raw) == nil {
@@ -222,13 +264,18 @@ func (p *Publisher) Status() Status {
 	s.Queued = len(p.queue)
 	return s
 }
+
 func (p *Publisher) Start() {
 	if cfg := p.current().cfg; !cfg.Enabled || cfg.URL == "" {
 		return
 	}
+	p.startFlushLoop()
 	p.connect()
 }
+
 func (p *Publisher) Stop() {
+	p.stopFlushLoop()
+	p.FlushPending()
 	p.mu.Lock()
 	client := p.client
 	p.client = nil
@@ -239,6 +286,55 @@ func (p *Publisher) Stop() {
 		client.Disconnect(100)
 	}
 }
+
+func (p *Publisher) startFlushLoop() {
+	p.mu.Lock()
+	if p.flushStop != nil {
+		p.mu.Unlock()
+		return
+	}
+	ms := p.current().cfg.DataFlushMs
+	if ms < 50 {
+		ms = 50
+	}
+	if ms > 60000 {
+		ms = 60000
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	p.flushStop = cancel
+	p.flushDone = done
+	p.mu.Unlock()
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Duration(ms) * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				p.FlushPending()
+			}
+		}
+	}()
+}
+
+func (p *Publisher) stopFlushLoop() {
+	p.mu.Lock()
+	cancel, done := p.flushStop, p.flushDone
+	p.flushStop = nil
+	p.flushDone = nil
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		if done != nil {
+			<-done
+		}
+	}
+}
+
 func (p *Publisher) Rebirth() { p.publishBirths() }
 
 func (p *Publisher) connect() {
@@ -248,7 +344,7 @@ func (p *Publisher) connect() {
 	bd := p.status.BDSeq
 	p.persistLocked()
 	p.mu.Unlock()
-	will := encodePayload(uint64(time.Now().UnixMilli()), []metric{{Name: "bdSeq", Timestamp: time.Now().UnixMilli(), DataType: 9, Value: float64(bd)}}, 0)
+	will := encodePayload(uint64(time.Now().UnixMilli()), []metric{{Name: "bdSeq", Timestamp: time.Now().UnixMilli(), DataType: spbUInt64, Value: float64(bd)}}, 0)
 	brokerURL := normalizeBrokerURL(cfg.URL)
 	opts := mqtt.NewClientOptions().AddBroker(brokerURL).SetClientID(fmt.Sprintf("%s_%d", cfg.EdgeNodeID, os.Getpid())).SetCleanSession(true).SetAutoReconnect(true).SetConnectRetry(true).SetConnectRetryInterval(5 * time.Second)
 	if cfg.Username != "" {
@@ -267,7 +363,11 @@ func (p *Publisher) connect() {
 		p.status.LastError = ""
 		p.mu.Unlock()
 		client.Subscribe(fmt.Sprintf("spBv1.0/%s/STATE/+", cfg.GroupID), 1, p.handleMessage)
-		client.Subscribe(fmt.Sprintf("spBv1.0/%s/CMD/%s/#", cfg.GroupID, cfg.EdgeNodeID), 1, p.handleMessage)
+		client.Subscribe(fmt.Sprintf("spBv1.0/%s/NCMD/%s", cfg.GroupID, cfg.EdgeNodeID), 1, p.handleMessage)
+		client.Subscribe(fmt.Sprintf("spBv1.0/%s/DCMD/%s/+", cfg.GroupID, cfg.EdgeNodeID), 1, p.handleMessage)
+		if cfg.LegacyCmdTopic {
+			client.Subscribe(fmt.Sprintf("spBv1.0/%s/CMD/%s/#", cfg.GroupID, cfg.EdgeNodeID), 1, p.handleMessage)
+		}
 		p.publishBirths()
 		p.flush()
 	}
@@ -330,15 +430,22 @@ func (p *Publisher) handleMessage(_ mqtt.Client, message mqtt.Message) {
 		_ = p.OnCommand(command.Name, command.Value)
 		return
 	}
-	if p.OnCommand != nil {
-		for _, item := range decodeCommandMetrics(message.Payload()) {
-			if item.Name != "" && item.Value != nil {
-				_ = p.OnCommand(item.Name, item.Value)
+	metrics := decodeCommandMetrics(message.Payload())
+	for _, item := range metrics {
+		if item.Name == "Node Control/Rebirth" {
+			if b, ok := item.Value.(bool); ok && b {
+				p.publishBirths()
+				continue
 			}
+		}
+		if p.OnCommand != nil && item.Name != "" && item.Value != nil {
+			_ = p.OnCommand(item.Name, item.Value)
 		}
 	}
 }
 
+// PublishSample enqueues a tag update into the non-blocking per-channel batch buffer.
+// Samples are coalesced per tag and packed into multi-metric DDATA frames every DataFlushMs.
 func (p *Publisher) PublishSample(sample acquisition.Sample) {
 	m := p.current()
 	if !m.cfg.Enabled {
@@ -364,8 +471,93 @@ func (p *Publisher) PublishSample(sample acquisition.Sample) {
 	if tag.ID == "" {
 		return
 	}
-	data := encodePayload(uint64(time.Now().UnixMilli()), []metric{{Name: tag.Name, Timestamp: sample.SampledAt, DataType: dataType(tag.DataType), Value: value}}, p.nextSeq())
-	p.publishOrQueue(topic(m.cfg, "DDATA", channelName(m.channels, tag.ChannelID)), data)
+	chID := channelName(m.channels, tag.ChannelID)
+	p.pendingMu.Lock()
+	if p.pending == nil {
+		p.pending = make(map[string]map[string]metric)
+	}
+	bucket := p.pending[chID]
+	if bucket == nil {
+		bucket = make(map[string]metric)
+		p.pending[chID] = bucket
+	}
+	bucket[tag.Name] = metric{
+		Name:      tag.Name,
+		Timestamp: sample.SampledAt,
+		DataType:  dataType(tag.DataType),
+		Value:     value,
+	}
+	p.pendingMu.Unlock()
+}
+
+// FlushPending packs and publishes/queues all buffered per-channel metrics as multi-metric DDATA frames.
+func (p *Publisher) FlushPending() {
+	m := p.current()
+	if !m.cfg.Enabled {
+		return
+	}
+	p.pendingMu.Lock()
+	if len(p.pending) == 0 {
+		p.pendingMu.Unlock()
+		return
+	}
+	snapshot := p.pending
+	p.pending = make(map[string]map[string]metric)
+	p.pendingMu.Unlock()
+
+	channels := make([]string, 0, len(snapshot))
+	for chID := range snapshot {
+		channels = append(channels, chID)
+	}
+	sort.Strings(channels)
+
+	now := uint64(time.Now().UnixMilli())
+	for _, chID := range channels {
+		bucket := snapshot[chID]
+		if len(bucket) == 0 {
+			continue
+		}
+		names := make([]string, 0, len(bucket))
+		for name := range bucket {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		metrics := make([]metric, 0, len(names))
+		for _, name := range names {
+			metrics = append(metrics, bucket[name])
+		}
+		data := encodePayload(now, metrics, p.nextSeq())
+		p.publishOrQueue(topic(m.cfg, "DDATA", chID), data)
+	}
+}
+
+// PublishDeviceDeath emits a Sparkplug B DDEATH certificate when a southbound channel goes offline.
+func (p *Publisher) PublishDeviceDeath(channelID string) {
+	m := p.current()
+	if !m.cfg.Enabled || channelID == "" {
+		return
+	}
+	payload := encodePayload(uint64(time.Now().UnixMilli()), nil, p.nextSeq())
+	p.publishOrQueue(topic(m.cfg, "DDEATH", channelName(m.channels, channelID)), payload)
+}
+
+// PublishDeviceBirth emits a Sparkplug B DBIRTH certificate for a single channel coming online.
+func (p *Publisher) PublishDeviceBirth(channelID string) {
+	m := p.current()
+	if !m.cfg.Enabled || channelID == "" {
+		return
+	}
+	now := time.Now().UnixMilli()
+	var metrics []metric
+	for _, tag := range m.tags {
+		if tag.ChannelID == channelID {
+			metrics = append(metrics, metric{Name: tag.Name, Timestamp: now, DataType: dataType(tag.DataType), Value: defaultValueForType(tag.DataType)})
+		}
+	}
+	if len(metrics) == 0 {
+		return
+	}
+	p.publishOrQueue(topic(m.cfg, "DBIRTH", channelName(m.channels, channelID)), encodePayload(uint64(now), metrics, p.nextSeq()))
 }
 
 func (p *Publisher) PublishShadow(snapshot any) {
@@ -385,7 +577,13 @@ func (p *Publisher) publishBirths() {
 	if !m.cfg.Enabled {
 		return
 	}
-	nb := encodePayload(uint64(time.Now().UnixMilli()), []metric{{Name: "Node Control/Rebirth", Timestamp: time.Now().UnixMilli(), DataType: 12, Value: false}, {Name: "bdSeq", Timestamp: time.Now().UnixMilli(), DataType: 9, Value: float64(p.Status().BDSeq)}}, p.nextSeq())
+	now := time.Now().UnixMilli()
+	// Sparkplug B v1.0 requires NBIRTH seq = 0.
+	nbSeq := p.resetSeqForBirth()
+	nb := encodePayload(uint64(now), []metric{
+		{Name: "Node Control/Rebirth", Timestamp: now, DataType: spbBoolean, Value: false},
+		{Name: "bdSeq", Timestamp: now, DataType: spbUInt64, Value: float64(p.Status().BDSeq)},
+	}, nbSeq)
 	p.publishOrQueue(topic(m.cfg, "NBIRTH", ""), nb)
 	for _, channel := range m.channels {
 		if !channel.Enabled {
@@ -394,22 +592,42 @@ func (p *Publisher) publishBirths() {
 		var metrics []metric
 		for _, tag := range m.tags {
 			if tag.ChannelID == channel.ID {
-				metrics = append(metrics, metric{Name: tag.Name, Timestamp: time.Now().UnixMilli(), DataType: dataType(tag.DataType), Value: float64(0)})
+				metrics = append(metrics, metric{Name: tag.Name, Timestamp: now, DataType: dataType(tag.DataType), Value: defaultValueForType(tag.DataType)})
 			}
 		}
 		if len(metrics) > 0 {
-			p.publishOrQueue(topic(m.cfg, "DBIRTH", channel.ID), encodePayload(uint64(time.Now().UnixMilli()), metrics, p.nextSeq()))
+			p.publishOrQueue(topic(m.cfg, "DBIRTH", channel.ID), encodePayload(uint64(now), metrics, p.nextSeq()))
 		}
 	}
+}
+
+func defaultValueForType(t string) any {
+	switch t {
+	case "Bool":
+		return false
+	case "String":
+		return ""
+	default:
+		return float64(0)
+	}
+}
+
+func (p *Publisher) resetSeqForBirth() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.status.Seq = 0
+	p.persistLocked()
+	return 0
 }
 
 func (p *Publisher) nextSeq() uint64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.status.Seq++
+	p.status.Seq = (p.status.Seq + 1) % 256
 	p.persistLocked()
 	return p.status.Seq
 }
+
 func (p *Publisher) publishOrQueue(topicName string, payload []byte) {
 	p.publishOrQueueWithRetain(topicName, payload, false)
 }
@@ -425,8 +643,7 @@ func (p *Publisher) publishOrQueueWithRetain(topicName string, payload []byte, r
 	p.mu.Unlock()
 	if connected {
 		token := client.Publish(topicName, 0, retain, payload)
-		token.Wait()
-		if token.Error() == nil {
+		if token.WaitTimeout(5*time.Second) && token.Error() == nil {
 			p.recordPublished()
 			return
 		}
@@ -435,10 +652,16 @@ func (p *Publisher) publishOrQueueWithRetain(topicName string, payload []byte, r
 	if isCoalescibleTopic(topicName) {
 		for i := range p.queue {
 			if p.queue[i].Topic == topicName {
-				p.queue[i].Payload = payload
+				merged := payload
+				if strings.Contains(topicName, "/DDATA/") {
+					if m, ok := mergeDDATAPayloads(p.queue[i].Payload, payload); ok {
+						merged = m
+					}
+				}
+				p.queue[i].Payload = merged
 				p.queue[i].Retain = retain
 				if p.state != nil {
-					p.state.Exec(`UPDATE northbound_queue SET payload = ?, retain = ? WHERE id = ?`, payload, boolInt(retain), p.queue[i].id)
+					p.state.Exec(`UPDATE northbound_queue SET payload = ?, retain = ? WHERE id = ?`, merged, boolInt(retain), p.queue[i].id)
 				} else {
 					p.persistLocked()
 				}
@@ -466,15 +689,45 @@ func (p *Publisher) publishOrQueueWithRetain(topicName string, payload []byte, r
 	p.mu.Unlock()
 }
 
+// mergeDDATAPayloads merges two Sparkplug B DDATA protobuf payloads for the same device
+// so offline updates for different tags on the same channel do not overwrite each other.
+// Returns (nil, false) if either payload is not a valid Sparkplug B metric payload.
+func mergeDDATAPayloads(oldRaw, newRaw []byte) ([]byte, bool) {
+	oldMetrics, ok1 := decodeMetricsFull(oldRaw)
+	newMetrics, ok2 := decodeMetricsFull(newRaw)
+	if !ok1 || !ok2 || len(oldMetrics) == 0 || len(newMetrics) == 0 {
+		return nil, false
+	}
+	byName := make(map[string]metric, len(oldMetrics)+len(newMetrics))
+	for _, m := range oldMetrics {
+		byName[m.Name] = m
+	}
+	for _, m := range newMetrics {
+		byName[m.Name] = m
+	}
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	merged := make([]metric, 0, len(names))
+	for _, name := range names {
+		merged = append(merged, byName[name])
+	}
+	seq := extractPayloadSeq(newRaw)
+	return encodePayload(uint64(time.Now().UnixMilli()), merged, seq), true
+}
+
 // DDATA and BIRTH messages describe the latest state for a topic. Keeping only
-// the newest pending payload prevents a broker outage or repeated REBIRTH from
-// turning the durable queue into an unbounded history of stale snapshots.
+// the newest pending payload (with metric-level merge for DDATA) prevents a broker
+// outage or repeated REBIRTH from turning the durable queue into an unbounded history.
 func isCoalescibleTopic(topicName string) bool {
 	return strings.Contains(topicName, "/DDATA/") ||
 		strings.Contains(topicName, "/NBIRTH/") ||
 		strings.Contains(topicName, "/DBIRTH/") ||
 		strings.Contains(topicName, "/shadow/")
 }
+
 func (p *Publisher) flush() {
 	p.mu.Lock()
 	client := p.client
@@ -485,8 +738,7 @@ func (p *Publisher) flush() {
 	}
 	for _, item := range queue {
 		token := client.Publish(item.Topic, 0, item.Retain, item.Payload)
-		token.Wait()
-		if token.Error() != nil {
+		if !token.WaitTimeout(5*time.Second) || token.Error() != nil {
 			return
 		}
 		p.mu.Lock()
@@ -569,51 +821,60 @@ func channelName(channels []acquisition.Channel, id string) string {
 func dataType(t string) int {
 	switch t {
 	case "Bool":
-		return 12
+		return spbBoolean
 	case "String":
-		return 13
+		return spbString
 	case "Double":
-		return 11
+		return spbDouble
 	case "Float":
-		return 10
+		return spbFloat
+	case "Int16":
+		return spbInt16
 	case "Int32":
-		return 4
+		return spbInt32
 	case "UInt16":
-		return 7
+		return spbUInt16
 	default:
-		return 11
+		return spbDouble
 	}
 }
 func encodePayload(timestamp uint64, metrics []metric, seq uint64) []byte {
-	out := appendVarint(nil, 8, timestamp)
+	out := appendVarint(nil, 1<<3|0, timestamp)
 	for _, m := range metrics {
 		encoded := encodeMetric(m)
 		out = append(out, fieldBytes(2, encoded)...)
 	}
-	return appendVarint(out, 24, seq)
+	return appendVarint(out, 3<<3|0, seq)
 }
+
+// encodeMetric encodes a Sparkplug B v1.0 Payload.Metric message using official proto field tags:
+// name=1, timestamp=3, datatype=4, int_value=10, long_value=11, float_value=12, double_value=13,
+// boolean_value=14, string_value=15.
 func encodeMetric(m metric) []byte {
 	out := fieldString(1, m.Name)
-	out = appendVarint(out, 24, uint64(m.Timestamp))
-	out = appendVarint(out, 32, uint64(m.DataType))
+	out = appendVarint(out, 3<<3|0, uint64(m.Timestamp))
+	out = appendVarint(out, 4<<3|0, uint64(m.DataType))
 	switch v := m.Value.(type) {
 	case bool:
-		out = appendVarint(out, 104, boolNum(v))
+		out = appendVarint(out, 14<<3|0, boolNum(v))
 	case string:
-		out = append(out, fieldString(14, v)...)
+		out = append(out, fieldString(15, v)...)
 	case float64:
-		if m.DataType == 10 {
+		switch m.DataType {
+		case spbFloat:
 			b := make([]byte, 4)
 			binary.LittleEndian.PutUint32(b, math.Float32bits(float32(v)))
-			out = append(out, 0x55)
+			out = appendUvarint(out, 12<<3|5)
 			out = append(out, b...)
-		} else if m.DataType == 11 {
+		case spbDouble:
 			b := make([]byte, 8)
 			binary.LittleEndian.PutUint64(b, math.Float64bits(v))
-			out = append(out, 0x49)
+			out = appendUvarint(out, 13<<3|1)
 			out = append(out, b...)
-		} else {
-			out = appendVarint(out, 88, uint64(v))
+		case spbInt64, spbUInt64:
+			out = appendVarint(out, 11<<3|0, uint64(v))
+		default:
+			out = appendVarint(out, 10<<3|0, uint64(uint32(int32(v))))
 		}
 	}
 	return out
@@ -650,118 +911,169 @@ type commandMetric struct {
 	Value any
 }
 
-// decodeCommandMetrics decodes the Sparkplug B Payload/Metric subset used by
-// CMD messages. It intentionally skips unknown protobuf fields so newer
-// Sparkplug producers remain interoperable.
-func decodeCommandMetrics(raw []byte) []commandMetric {
-	var result []commandMetric
+func extractPayloadSeq(raw []byte) uint64 {
 	for len(raw) > 0 {
 		field, wire, n, ok := readProtoKey(raw)
 		if !ok {
-			break
+			return 0
+		}
+		raw = raw[n:]
+		if wire == 0 {
+			val, c, ok := readProtoVarint(raw)
+			if !ok {
+				return 0
+			}
+			if field == 3 {
+				return val
+			}
+			raw = raw[c:]
+			continue
+		}
+		c, ok := skipProtoValue(raw, wire)
+		if !ok {
+			return 0
+		}
+		raw = raw[c:]
+	}
+	return 0
+}
+
+func decodeMetricsFull(raw []byte) ([]metric, bool) {
+	var result []metric
+	for len(raw) > 0 {
+		field, wire, n, ok := readProtoKey(raw)
+		if !ok {
+			return nil, false
 		}
 		raw = raw[n:]
 		if wire == 2 {
 			length, n, ok := readProtoVarint(raw)
 			if !ok || length > uint64(len(raw)-n) {
-				break
+				return nil, false
 			}
 			value := raw[n : n+int(length)]
 			raw = raw[n+int(length):]
 			if field == 2 {
-				if metric, ok := decodeCommandMetric(value); ok {
-					result = append(result, metric)
+				if m, ok := decodeMetricFull(value); ok {
+					result = append(result, m)
 				}
 			}
 			continue
 		}
 		n, ok = skipProtoValue(raw, wire)
 		if !ok {
-			break
+			return nil, false
 		}
 		raw = raw[n:]
 	}
-	return result
+	return result, len(result) > 0
 }
 
-func decodeCommandMetric(raw []byte) (commandMetric, bool) {
-	var metric commandMetric
-	var dataType uint64
-	var intValue uint64
+func decodeMetricFull(raw []byte) (metric, bool) {
+	var m metric
+	var intValue uint32
+	var longValue uint64
 	var boolValue bool
 	var floatValue float32
 	var doubleValue float64
 	var stringValue string
 	var hasValue bool
+	var valueField uint64
 	for len(raw) > 0 {
 		field, wire, n, ok := readProtoKey(raw)
 		if !ok {
-			return commandMetric{}, false
+			return metric{}, false
 		}
 		raw = raw[n:]
 		switch wire {
 		case 0:
 			value, consumed, ok := readProtoVarint(raw)
 			if !ok {
-				return commandMetric{}, false
+				return metric{}, false
 			}
 			raw = raw[consumed:]
 			switch field {
+			case 3:
+				m.Timestamp = int64(value)
 			case 4:
-				dataType = value
+				m.DataType = int(value)
+			case 10:
+				intValue, hasValue, valueField = uint32(value), true, 10
 			case 11:
-				intValue, hasValue = value, true
-			case 13:
-				boolValue, hasValue = value != 0, true
+				longValue, hasValue, valueField = value, true, 11
+			case 14:
+				boolValue, hasValue, valueField = value != 0, true, 14
 			}
 		case 1:
 			if len(raw) < 8 {
-				return commandMetric{}, false
+				return metric{}, false
 			}
-			if field == 9 {
-				doubleValue, hasValue = math.Float64frombits(binary.LittleEndian.Uint64(raw)), true
+			if field == 13 {
+				doubleValue, hasValue, valueField = math.Float64frombits(binary.LittleEndian.Uint64(raw)), true, 13
 			}
 			raw = raw[8:]
 		case 5:
 			if len(raw) < 4 {
-				return commandMetric{}, false
+				return metric{}, false
 			}
-			if field == 10 {
-				floatValue, hasValue = math.Float32frombits(binary.LittleEndian.Uint32(raw)), true
+			if field == 12 {
+				floatValue, hasValue, valueField = math.Float32frombits(binary.LittleEndian.Uint32(raw)), true, 12
 			}
 			raw = raw[4:]
 		case 2:
 			length, consumed, ok := readProtoVarint(raw)
 			if !ok || length > uint64(len(raw)-consumed) {
-				return commandMetric{}, false
+				return metric{}, false
 			}
 			value := raw[consumed : consumed+int(length)]
 			raw = raw[consumed+int(length):]
 			if field == 1 {
-				metric.Name = string(value)
-			} else if field == 14 {
-				stringValue, hasValue = string(value), true
+				m.Name = string(value)
+			} else if field == 15 {
+				stringValue, hasValue, valueField = string(value), true, 15
 			}
 		default:
-			return commandMetric{}, false
+			return metric{}, false
 		}
 	}
-	if metric.Name == "" || !hasValue {
-		return commandMetric{}, false
+	if m.Name == "" || !hasValue {
+		return metric{}, false
 	}
-	switch dataType {
-	case 10:
-		metric.Value = float64(floatValue)
-	case 11:
-		metric.Value = doubleValue
+	switch valueField {
 	case 12:
-		metric.Value = boolValue
+		m.Value = float64(floatValue)
 	case 13:
-		metric.Value = stringValue
-	default:
-		metric.Value = float64(int32(uint32(intValue)))
+		m.Value = doubleValue
+	case 14:
+		m.Value = boolValue
+	case 15:
+		m.Value = stringValue
+	case 11:
+		if m.DataType == spbInt64 {
+			m.Value = float64(int64(longValue))
+		} else {
+			m.Value = float64(longValue)
+		}
+	case 10:
+		if m.DataType == spbUInt8 || m.DataType == spbUInt16 || m.DataType == spbUInt32 {
+			m.Value = float64(intValue)
+		} else {
+			m.Value = float64(int32(intValue))
+		}
 	}
-	return metric, true
+	return m, true
+}
+
+// decodeCommandMetrics decodes the Sparkplug B v1.0 Payload/Metric subset used by
+// NCMD/DCMD messages. It skips unknown protobuf fields so newer Sparkplug producers
+// remain interoperable.
+func decodeCommandMetrics(raw []byte) []commandMetric {
+	metrics, _ := decodeMetricsFull(raw)
+	result := make([]commandMetric, 0, len(metrics))
+	for _, m := range metrics {
+		result = append(result, commandMetric{Name: m.Name, Value: m.Value})
+	}
+	return result
 }
 
 func readProtoKey(raw []byte) (field uint64, wire byte, consumed int, ok bool) {

@@ -25,15 +25,24 @@ type runtimeHost interface {
 	lockConfig()
 	unlockConfig()
 	acquisition() *acquisition.Engine
-	storageWriter() *storage.Writer
+	storageManager() *storage.Manager
 	storageDB() string
 	storageTasksSnapshot() []map[string]any
+	recordScriptWrite(scriptName, tagID string, value any, err error)
 }
 
 func (s *Server) lockConfig()                      { s.configMu.Lock() }
 func (s *Server) unlockConfig()                    { s.configMu.Unlock() }
 func (s *Server) acquisition() *acquisition.Engine { return s.engine }
-func (s *Server) storageWriter() *storage.Writer   { return s.storage }
+func (s *Server) storageManager() *storage.Manager { return s.storageMgr }
+func (s *Server) recordScriptWrite(scriptName, tagID string, value any, err error) {
+	actorName := "script:" + scriptName
+	if err == nil && s.shadowStore != nil {
+		s.shadowStore.SetDesired(tagID, value, actorName)
+		s.scheduleShadowPublish()
+	}
+	s.recordWriteBy(actorName, tagID, decodeAnyValue(value), err)
+}
 
 // Runtime 分发采集样本。各组件为 nil 时跳过（测试与精简部署）。
 type Runtime struct {
@@ -46,8 +55,8 @@ func (rt *Runtime) onSample(sample acquisition.Sample) {
 	s := rt.server
 	s.historyStore.add(sample)
 	tag, known := rt.tag(sample.TagID)
-	if s.storage != nil && known {
-		s.storage.Enqueue(acquisition.Tag{ID: tag.ID, Name: tag.Name, ChannelID: tag.ChannelID, DataType: tag.DataType}, sample)
+	if s.storageMgr != nil && known {
+		s.storageMgr.EnqueuePoint(acquisition.Tag{ID: tag.ID, Name: tag.Name, ChannelID: tag.ChannelID, DataType: tag.DataType}, sample)
 	}
 	if s.taskEngine != nil {
 		s.taskEngine.onSample(sample)

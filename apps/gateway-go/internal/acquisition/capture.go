@@ -44,14 +44,22 @@ func ringFor(channelID string) *frameRing {
 }
 
 func recordFrame(channelID, dir string, data []byte) {
+	recordFrameWithNote(channelID, dir, data, "")
+}
+
+func recordFrameWithNote(channelID, dir string, data []byte, note string) {
 	if channelID == "" || len(data) == 0 {
 		return
 	}
 	n := len(data)
 	shown := data
-	note := ""
 	if n > frameMaxBytes {
-		shown, note = data[:frameMaxBytes], "truncated"
+		shown = data[:frameMaxBytes]
+		if note == "" {
+			note = "truncated"
+		} else {
+			note = note + " (truncated)"
+		}
 	}
 	ring := ringFor(channelID)
 	ring.mu.Lock()

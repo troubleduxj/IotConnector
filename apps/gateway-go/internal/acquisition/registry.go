@@ -1,16 +1,15 @@
 package acquisition
 
-import "os"
-
-// NewFactory returns the protocol registry. Real drivers are opt-in through
-// channel.params.driver so Node and Go can share one configuration during migration.
+// NewFactory returns the protocol registry. All 10 supported industrial protocols
+// route to their native Go drivers by default; set params.driver="simulation" to
+// use the built-in simulation driver for local testing.
 func NewFactory() DriverFactory {
 	return func(channel Channel, tags []Tag, publish func(Sample), setStatus func(ChannelStatus)) Driver {
 		requested, _ := channel.Params["driver"].(string)
-		// GATEWAY_GO_DRIVER_MODE=go enables transparent Go routing for protocols
-		// already covered by Go. Explicit params.driver always wins, preserving
-		// per-channel rollout and rollback during the Node migration.
-		if driverMode() == "go" && requested == "" {
+		if requested == "simulation" {
+			return newSimulationDriver(channel, tags, publish, setStatus)
+		}
+		if requested == "" || requested == "auto" || requested == "go" {
 			switch channel.Protocol {
 			case "Modbus TCP":
 				requested = "modbus-go"
@@ -32,10 +31,11 @@ func NewFactory() DriverFactory {
 				requested = "mqtt-go"
 			case "IEC 60870-5-104":
 				requested = "iec104-go"
+			case ProtocolSQLRDB:
+				requested = "rdb-go"
+			case ProtocolHTTPREST:
+				requested = "http-go"
 			}
-		}
-		if requested == "simulation" {
-			return newSimulationDriver(channel, tags, publish, setStatus)
 		}
 		if requested == "modbus-go" && channel.Protocol == "Modbus TCP" {
 			return newModbusDriver(channel, tags, publish, setStatus)
@@ -67,14 +67,12 @@ func NewFactory() DriverFactory {
 		if requested == "s7-go" && channel.Protocol == "Siemens Profinet" {
 			return newS7Driver(channel, tags, publish, setStatus)
 		}
+		if requested == "rdb-go" && channel.Protocol == ProtocolSQLRDB {
+			return newRDBDriver(channel, tags, publish, setStatus)
+		}
+		if requested == "http-go" && channel.Protocol == ProtocolHTTPREST {
+			return newHTTPDriver(channel, tags, publish, setStatus)
+		}
 		return nil
 	}
-}
-
-// driverMode 读 FB_DRIVER_MODE，兼容旧名 GATEWAY_GO_DRIVER_MODE（H2）。
-func driverMode() string {
-	if value := os.Getenv("FB_DRIVER_MODE"); value != "" {
-		return value
-	}
-	return os.Getenv("GATEWAY_GO_DRIVER_MODE")
 }

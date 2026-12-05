@@ -37,18 +37,23 @@ func (d *snmpDriver) Start(parent context.Context) error {
 	d.cancel = cancel
 	d.done = make(chan struct{})
 	d.mu.Unlock()
-	go d.loop(ctx, d.done)
+	go func() {
+		defer close(d.done)
+		runPollLoop(ctx, d.channel, 200*time.Millisecond, d.tags, d.Read, d.publish, d.setStatus)
+		d.setStatus(ChannelStatus{ID: d.channel.ID, State: "disabled", Detail: "stopped"})
+	}()
 	return nil
 }
 
 func (d *snmpDriver) Stop(ctx context.Context) error {
 	d.mu.Lock()
-	cancel, done := d.cancel, d.done
+	cancel, done, client := d.cancel, d.done, d.client
 	d.cancel = nil
-	if d.client != nil {
-		d.client.Conn = nil
-	}
 	d.client = nil
+	if client != nil && client.Conn != nil {
+		_ = client.Conn.Close()
+		client.Conn = nil
+	}
 	d.mu.Unlock()
 	if cancel == nil {
 		return nil
@@ -63,39 +68,45 @@ func (d *snmpDriver) Stop(ctx context.Context) error {
 }
 
 func (d *snmpDriver) Read(ctx context.Context, tags []Tag) ([]Sample, error) {
+	if len(tags) == 0 {
+		return nil, nil
+	}
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	client, err := d.ensureClientLocked(ctx)
-	d.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+	byOID := make(map[string]Tag, len(tags))
 	oids := make([]string, 0, len(tags))
 	for _, tag := range tags {
+		byOID[normalizeSNMPOID(tag.Address)] = tag
 		oids = append(oids, tag.Address)
 	}
-	result, err := client.Get(oids)
-	if err != nil {
-		d.mu.Lock()
-		if d.client == client {
-			_ = client.Conn.Close()
+	const maxOIDsPerGet = 60
+	samples := make([]Sample, 0, len(tags))
+	for start := 0; start < len(oids); start += maxOIDsPerGet {
+		end := start + maxOIDsPerGet
+		if end > len(oids) {
+			end = len(oids)
+		}
+		result, getErr := client.Get(oids[start:end])
+		if getErr != nil {
+			if client.Conn != nil {
+				_ = client.Conn.Close()
+			}
 			d.client = nil
+			return nil, getErr
 		}
-		d.mu.Unlock()
-		return nil, err
-	}
-	samples := make([]Sample, 0, len(result.Variables))
-	byOID := make(map[string]Tag, len(tags))
-	for _, tag := range tags {
-		byOID[normalizeSNMPOID(tag.Address)] = tag
-	}
-	for _, variable := range result.Variables {
-		tag, ok := byOID[normalizeSNMPOID(variable.Name)]
-		if !ok {
-			continue
-		}
-		value, quality := convertSNMPValue(variable)
 		now := time.Now().UnixMilli()
-		samples = append(samples, Sample{TagID: tag.ID, Value: value, Quality: quality, SampledAt: now, ReceivedAt: now})
+		for _, variable := range result.Variables {
+			tag, ok := byOID[normalizeSNMPOID(variable.Name)]
+			if !ok {
+				continue
+			}
+			value, quality := convertSNMPValue(variable)
+			samples = append(samples, Sample{TagID: tag.ID, Value: value, Quality: quality, SampledAt: now, ReceivedAt: now})
+		}
 	}
 	return samples, nil
 }
@@ -124,59 +135,29 @@ func (d *snmpDriver) Write(ctx context.Context, tag Tag, value Value) error {
 		pdu = gosnmp.SnmpPDU{Name: tag.Address, Type: gosnmp.Integer, Value: int(*value.Number)}
 	}
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	client, err := d.ensureClientLocked(ctx)
-	d.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	if _, err = client.Set([]gosnmp.SnmpPDU{pdu}); err != nil {
-		d.mu.Lock()
-		if d.client == client {
+		if client.Conn != nil {
 			_ = client.Conn.Close()
-			d.client = nil
 		}
-		d.mu.Unlock()
+		d.client = nil
 	}
 	return err
 }
 
 func (d *snmpDriver) Test(ctx context.Context, tags []Tag) error {
 	if len(tags) == 0 {
-		return fmt.Errorf("SNMP test requires at least one tag")
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		_, err := d.ensureClientLocked(ctx)
+		return err
 	}
 	_, err := d.Read(ctx, tags[:1])
 	return err
-}
-
-func (d *snmpDriver) loop(ctx context.Context, done chan struct{}) {
-	defer close(done)
-	interval := time.Duration(d.channel.PollIntervalMs) * time.Millisecond
-	if interval < 200*time.Millisecond {
-		interval = 200 * time.Millisecond
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "disabled", Detail: "stopped"})
-			return
-		default:
-		}
-		started := time.Now()
-		if samples, err := d.Read(ctx, d.tags); err != nil {
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "offline", Detail: err.Error()})
-		} else {
-			for _, sample := range samples {
-				d.publish(sample)
-			}
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "online", Detail: fmt.Sprintf("OK %d OID %dms", len(samples), time.Since(started).Milliseconds())})
-		}
-		select {
-		case <-ctx.Done():
-		case <-ticker.C:
-		}
-	}
 }
 
 func (d *snmpDriver) ensureClientLocked(ctx context.Context) (*gosnmp.GoSNMP, error) {

@@ -18,10 +18,39 @@ import (
 const FileName = "gateway.db"
 
 // DB 包装 *sql.DB。SQLite 同一时刻只允许一个写者，写连接数限制为 1，
-// 配合 WAL 与 busy_timeout，避免并发写入返回 SQLITE_BUSY。
+// 同时提供独立只读连接池 RO()（mode=ro, MaxOpenConns=4），在 WAL 模式下实现读写并行，
+// 避免并发写入返回 SQLITE_BUSY 或长查询阻塞写入。
 type DB struct {
 	*sql.DB
+	ro   *sql.DB
 	Path string
+}
+
+// RO 返回用于只读查询的连接池；内存库或未开启只读池时回退至主连接。
+func (db *DB) RO() *sql.DB {
+	if db == nil {
+		return nil
+	}
+	if db.ro != nil {
+		return db.ro
+	}
+	return db.DB
+}
+
+// Close 同时关闭只读连接池与主写连接。
+func (db *DB) Close() error {
+	if db == nil {
+		return nil
+	}
+	var roErr error
+	if db.ro != nil {
+		roErr = db.ro.Close()
+	}
+	rwErr := db.DB.Close()
+	if rwErr != nil {
+		return rwErr
+	}
+	return roErr
 }
 
 // Open 打开（必要时创建）dataDir 下的 gateway.db 并执行全部迁移。
@@ -59,6 +88,18 @@ func OpenPath(ctx context.Context, path string) (*DB, error) {
 		return nil, err
 	}
 	_ = os.Chmod(path, 0o640)
+	// 打开独立只读池（WAL 下允许与单写者并行读取，MaxOpenConns=4）。
+	roDSN := "file:" + filepath.ToSlash(path) +
+		"?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)"
+	if roDB, roErr := sql.Open("sqlite", roDSN); roErr == nil {
+		roDB.SetMaxOpenConns(4)
+		roDB.SetMaxIdleConns(2)
+		if roDB.PingContext(pingCtx) == nil {
+			db.ro = roDB
+		} else {
+			_ = roDB.Close()
+		}
+	}
 	return db, nil
 }
 
@@ -159,6 +200,36 @@ CREATE TABLE config_versions (
     sha256     TEXT NOT NULL,
     body       TEXT NOT NULL
 );
+`},
+	// Phase 1：outbox 支持质量码与字符串值，配方下发历史独立建表。
+	{4, "outbox quality/str_val and recipe downloads", `
+ALTER TABLE outbox_points ADD COLUMN quality INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox_points ADD COLUMN str_val TEXT NOT NULL DEFAULT '';
+CREATE TABLE recipe_downloads (
+    id          TEXT PRIMARY KEY,
+    recipe_id   TEXT NOT NULL,
+    recipe_name TEXT NOT NULL,
+    actor       TEXT NOT NULL DEFAULT '',
+    ok          INTEGER NOT NULL DEFAULT 0,
+    ts          INTEGER NOT NULL,
+    results     TEXT NOT NULL
+);
+CREATE INDEX recipe_downloads_ts ON recipe_downloads(ts);
+`},
+	// Multi-TSDB Stage 1：outbox 按 sink_id 隔离多数据源队列；本地 SQLite 支持存储规则快照归档。
+	{5, "multi-sink outbox and local snapshots", `
+ALTER TABLE outbox_points ADD COLUMN sink_id TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE outbox_alarms ADD COLUMN sink_id TEXT NOT NULL DEFAULT 'default';
+CREATE INDEX outbox_points_sink_id ON outbox_points(sink_id, id);
+CREATE INDEX outbox_alarms_sink_id ON outbox_alarms(sink_id, id);
+CREATE TABLE storage_snapshots (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_name TEXT NOT NULL,
+    batch_id   TEXT NOT NULL DEFAULT '',
+    ts         INTEGER NOT NULL,
+    fields     TEXT NOT NULL
+);
+CREATE INDEX storage_snapshots_tbl_ts ON storage_snapshots(table_name, ts);
 `},
 }
 

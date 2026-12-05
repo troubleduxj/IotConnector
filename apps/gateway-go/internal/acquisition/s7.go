@@ -125,7 +125,11 @@ func (d *s7Driver) Start(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	d.cancel, d.done = cancel, make(chan struct{})
 	d.mu.Unlock()
-	go d.loop(ctx, d.done)
+	go func() {
+		defer close(d.done)
+		runPollLoop(ctx, d.channel, 300*time.Millisecond, d.tags, d.Read, d.publish, d.setStatus)
+		d.setStatus(ChannelStatus{ID: d.channel.ID, State: "disabled", Detail: "stopped"})
+	}()
 	return nil
 }
 
@@ -151,20 +155,20 @@ func (d *s7Driver) Stop(ctx context.Context) error {
 
 func (d *s7Driver) Read(ctx context.Context, tags []Tag) ([]Sample, error) {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	client, err := d.ensureClientLocked(ctx)
-	d.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	result, err := d.readTags(client, tags)
+	result, err := d.readTagsLocked(client, tags)
 	if err != nil {
-		d.resetClient()
+		d.resetClientLocked()
 		return nil, err
 	}
 	return result, nil
 }
 
-func (d *s7Driver) readTags(client gos7.Client, tags []Tag) ([]Sample, error) {
+func (d *s7Driver) readTagsLocked(client gos7.Client, tags []Tag) ([]Sample, error) {
 	if len(tags) <= 1 {
 		result := make([]Sample, 0, len(tags))
 		for _, tag := range tags {
@@ -178,6 +182,8 @@ func (d *s7Driver) readTags(client gos7.Client, tags []Tag) ([]Sample, error) {
 		return result, nil
 	}
 	result := make([]Sample, 0, len(tags))
+	goodTotal := 0
+	var firstErr error
 	for start := 0; start < len(tags); start += 20 {
 		end := start + 20
 		if end > len(tags) {
@@ -185,19 +191,29 @@ func (d *s7Driver) readTags(client gos7.Client, tags []Tag) ([]Sample, error) {
 		}
 		batch, err := d.readTagBatch(client, tags[start:end])
 		if err != nil {
-			// Some older CPUs and simulators do not implement Read Var. Preserve
-			// compatibility by retrying this batch with individual reads.
+			// Some older CPUs and simulators do not implement Read Var, or a single tag
+			// address is invalid. Retry individually to isolate per-tag QualityBad.
 			batch = make([]Sample, 0, end-start)
 			for _, tag := range tags[start:end] {
 				value, readErr := d.readTag(client, tag)
-				if readErr != nil {
-					return nil, readErr
-				}
 				now := time.Now().UnixMilli()
+				if readErr != nil {
+					if firstErr == nil {
+						firstErr = readErr
+					}
+					batch = append(batch, Sample{TagID: tag.ID, Quality: QualityBad, SampledAt: now, ReceivedAt: now})
+					continue
+				}
+				goodTotal++
 				batch = append(batch, Sample{TagID: tag.ID, Value: value, Quality: QualityGood, SampledAt: now, ReceivedAt: now})
 			}
+		} else {
+			goodTotal += len(batch)
 		}
 		result = append(result, batch...)
+	}
+	if len(tags) > 0 && goodTotal == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	return result, nil
 }
@@ -278,8 +294,8 @@ func (d *s7Driver) Write(ctx context.Context, tag Tag, value Value) error {
 		return err
 	}
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	client, err := d.ensureClientLocked(ctx)
-	d.mu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -293,10 +309,15 @@ func (d *s7Driver) Write(ctx context.Context, tag Tag, value Value) error {
 		}
 		// A bit write must preserve the other seven bits in the same byte.
 		if err := readS7Area(client, address, buffer); err != nil {
-			d.resetClient()
+			d.resetClientLocked()
 			return err
 		}
 		buffer[0] = helper.SetBoolAt(buffer[0], address.bit, *value.Bool)
+	case "Byte":
+		if value.Number == nil {
+			return fmt.Errorf("S7 Byte write requires numeric value")
+		}
+		buffer[0] = byte(*value.Number)
 	case "Float":
 		if value.Number == nil {
 			return fmt.Errorf("S7 Float write requires numeric value")
@@ -319,7 +340,7 @@ func (d *s7Driver) Write(ctx context.Context, tag Tag, value Value) error {
 		helper.SetValueAt(buffer, 0, int16(*value.Number))
 	}
 	if err := writeS7Area(client, address, buffer); err != nil {
-		d.resetClient()
+		d.resetClientLocked()
 		return err
 	}
 	return nil
@@ -327,41 +348,13 @@ func (d *s7Driver) Write(ctx context.Context, tag Tag, value Value) error {
 
 func (d *s7Driver) Test(ctx context.Context, tags []Tag) error {
 	if len(tags) == 0 {
-		return fmt.Errorf("S7 test requires at least one tag")
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		_, err := d.ensureClientLocked(ctx)
+		return err
 	}
 	_, err := d.Read(ctx, tags[:1])
 	return err
-}
-
-func (d *s7Driver) loop(ctx context.Context, done chan struct{}) {
-	defer close(done)
-	interval := time.Duration(d.channel.PollIntervalMs) * time.Millisecond
-	if interval < 300*time.Millisecond {
-		interval = 300 * time.Millisecond
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "disabled", Detail: "stopped"})
-			return
-		default:
-		}
-		started := time.Now()
-		if samples, err := d.Read(ctx, d.tags); err != nil {
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "offline", Detail: err.Error()})
-		} else {
-			for _, sample := range samples {
-				d.publish(sample)
-			}
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "online", Detail: fmt.Sprintf("OK %dms", time.Since(started).Milliseconds())})
-		}
-		select {
-		case <-ctx.Done():
-		case <-ticker.C:
-		}
-	}
 }
 
 func (d *s7Driver) ensureClientLocked(ctx context.Context) (gos7.Client, error) {
@@ -378,11 +371,9 @@ func (d *s7Driver) ensureClientLocked(ctx context.Context) (gos7.Client, error) 
 	return d.client, nil
 }
 
-func (d *s7Driver) resetClient() {
-	d.mu.Lock()
+func (d *s7Driver) resetClientLocked() {
 	handler := d.handler
 	d.handler, d.client = nil, nil
-	d.mu.Unlock()
 	if handler != nil {
 		_ = handler.Close()
 	}

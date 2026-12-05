@@ -39,9 +39,10 @@ func (h *fakeHost) commitRawLocked(key string, value any) error {
 func (h *fakeHost) lockConfig()                            {}
 func (h *fakeHost) unlockConfig()                          {}
 func (h *fakeHost) acquisition() *acquisition.Engine       { return h.engine }
-func (h *fakeHost) storageWriter() *storage.Writer         { return nil }
+func (h *fakeHost) storageManager() *storage.Manager       { return nil }
 func (h *fakeHost) storageDB() string                      { return "factory_bridge" }
-func (h *fakeHost) storageTasksSnapshot() []map[string]any { return nil }
+func (h *fakeHost) storageTasksSnapshot() []map[string]any             { return nil }
+func (h *fakeHost) recordScriptWrite(string, string, any, error)       {}
 
 func TestScriptEngineRunsAgainstMinimalHost(t *testing.T) {
 	t.Setenv("FB_SCRIPT_INLINE", "1") // 进程内执行，测试不依赖子进程

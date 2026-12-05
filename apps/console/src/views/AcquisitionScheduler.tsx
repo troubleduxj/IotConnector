@@ -1,15 +1,25 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, Timer, RefreshCcw, Loader2 } from 'lucide-react';
+import { Activity, Clock, Database, Gauge, Loader2, RefreshCcw, Server, Timer } from 'lucide-react';
 import { fetchScheduler, rebalanceScheduler, type SchedulerStats } from '../api';
 import { useI18n } from '../i18n';
+import { useAuth, ROLE_MIN_HINT } from '../auth';
 import { toast } from '../components/Toast';
 
-/** 采集调度（PRD M3）：真实引擎指标 —— 每通道采样率/通讯统计/周期延迟与全局吞吐；手动重均衡（FR-M3-03）。 */
+/**
+ * 采集调度（PRD M3）：真实引擎指标 —— 每通道采样率/通讯统计/周期延迟与全局吞吐；手动重均衡（FR-M3-03）。
+ * 周期利用率 = avgCycleMs / pollIntervalMs（UI_DESIGN_GUIDELINES §2.3 & §7：>80% 饱和玫红，50-80% 偏高琥珀，<50% 顺畅靛蓝）。
+ */
 
-function barColor(ratio: number): string {
-  if (ratio > 0.8) return 'bg-rose-500';
-  if (ratio > 0.5) return 'bg-amber-400';
-  return 'bg-indigo-500';
+export function computeCycleUtilization(
+  channel: { enabled: boolean; state: string; pollIntervalMs: number; avgCycleMs?: number },
+): { ratio: number; colorClass: string } {
+  if (!channel.enabled) return { ratio: 0, colorClass: 'bg-slate-300' };
+  if (channel.state !== 'online') return { ratio: 1, colorClass: 'bg-rose-500' };
+  const periodMs = Math.max(100, channel.pollIntervalMs || 1000);
+  const ratio = channel.avgCycleMs !== undefined ? Math.min(1, Math.max(0, channel.avgCycleMs / periodMs)) : 0;
+  if (ratio > 0.8) return { ratio, colorClass: 'bg-rose-500' };
+  if (ratio > 0.5) return { ratio, colorClass: 'bg-amber-400' };
+  return { ratio, colorClass: 'bg-indigo-500' };
 }
 
 export default function AcquisitionScheduler() {
@@ -17,6 +27,8 @@ export default function AcquisitionScheduler() {
   const [error, setError] = useState<string | null>(null);
   const [rebalancing, setRebalancing] = useState(false);
   const { t } = useI18n();
+  const { can } = useAuth();
+  const canEngineer = can('engineer');
 
   useEffect(() => {
     const load = (): void => {
@@ -42,16 +54,16 @@ export default function AcquisitionScheduler() {
   };
 
   const kpis = [
-    { label: t('sched.kpiThroughput'), value: `${stats?.rateHz ?? 0} /s` },
-    { label: t('sched.kpiOnline'), value: `${stats?.onlineChannels ?? 0} / ${stats?.channels.length ?? 0}` },
-    { label: t('sched.kpiSamples'), value: stats ? stats.totalSamples.toLocaleString() : '—' },
-    { label: t('sched.kpiUptime'), value: stats ? t('sched.minutes', { n: Math.floor(stats.uptimeSec / 60) }) : '—' },
-    { label: t('sched.kpiLatency'), value: stats?.avgCycleMs !== undefined ? `${stats.avgCycleMs} ms` : '—' },
+    { label: t('sched.kpiThroughput'), value: `${stats?.rateHz ?? 0} /s`, icon: Activity, tone: 'bg-indigo-50 text-indigo-600' },
+    { label: t('sched.kpiOnline'), value: `${stats?.onlineChannels ?? 0} / ${stats?.channels.length ?? 0}`, icon: Server, tone: 'bg-emerald-50 text-emerald-600' },
+    { label: t('sched.kpiSamples'), value: stats ? stats.totalSamples.toLocaleString() : '—', icon: Database, tone: 'bg-blue-50 text-blue-600' },
+    { label: t('sched.kpiUptime'), value: stats ? t('sched.minutes', { n: Math.floor(stats.uptimeSec / 60) }) : '—', icon: Clock, tone: 'bg-slate-100 text-slate-600' },
+    { label: t('sched.kpiLatency'), value: stats?.avgCycleMs !== undefined ? `${stats.avgCycleMs} ms` : '—', icon: Gauge, tone: 'bg-amber-50 text-amber-600' },
   ];
 
   return (
     <div className="space-y-6">
-      <div className="flex justify-between items-center">
+      <div className="flex justify-between items-center gap-4 flex-wrap">
         <div>
           <h2 className="text-lg font-bold text-slate-800">{t('sched.title')}</h2>
           <p className="text-sm text-slate-500 mt-1">{t('sched.subtitle')}</p>
@@ -59,7 +71,8 @@ export default function AcquisitionScheduler() {
         <div className="flex items-center gap-3">
           <button
             onClick={() => void doRebalance()}
-            disabled={rebalancing}
+            disabled={rebalancing || !canEngineer}
+            title={!canEngineer ? ROLE_MIN_HINT.engineer : undefined}
             className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {rebalancing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCcw className="w-3.5 h-3.5" />}
@@ -67,7 +80,7 @@ export default function AcquisitionScheduler() {
           </button>
           <span className="flex items-center gap-2 text-sm font-semibold text-slate-600">
             <span className={`w-2 h-2 rounded-full ${stats ? 'bg-emerald-500 animate-pulse' : 'bg-slate-300'}`} />
-            {stats ? 'Scheduler Active' : t('sched.loading')}
+            {stats ? t('sched.active') : t('sched.loading')}
           </span>
         </div>
       </div>
@@ -77,39 +90,39 @@ export default function AcquisitionScheduler() {
       )}
 
       {/* KPI */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
-        {kpis.map((kpi) => (
-          <div key={kpi.label} className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex items-center gap-4">
-            <div className="p-3 bg-indigo-50 text-indigo-600 rounded-lg"><Activity className="w-6 h-6" /></div>
-            <div>
-              <div className="text-2xl font-bold text-slate-800">{kpi.value}</div>
-              <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider mt-0.5">{kpi.label}</div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+        {kpis.map((kpi) => {
+          const Icon = kpi.icon;
+          return (
+            <div key={kpi.label} className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex items-center gap-4">
+              <div className={`p-3 rounded-lg shrink-0 ${kpi.tone}`}><Icon className="w-5 h-5" /></div>
+              <div className="min-w-0">
+                <div className="text-2xl font-bold font-mono tabular-nums text-slate-800 truncate">{kpi.value}</div>
+                <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider mt-0.5 truncate">{kpi.label}</div>
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       {/* 通道利用率 */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
+        <div className="px-6 py-4 border-b border-slate-100 bg-slate-50 flex items-center justify-between flex-wrap gap-2">
           <h3 className="font-bold text-slate-800 text-sm flex items-center gap-2">
             <Timer className="w-4 h-4 text-indigo-600" /> {t('sched.channelLoad')}
           </h3>
-          <div className="flex items-center gap-4 text-[11px] font-medium text-slate-500">
+          <div className="flex items-center gap-4 text-[11px] font-medium text-slate-500 flex-wrap">
             <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded bg-indigo-500" /> {t('sched.legendOk')}</span>
             <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded bg-amber-400" /> {t('sched.legendHigh')}</span>
-            <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded bg-rose-500" /> {t('sched.legendSaturated')}</span>
+            <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded bg-rose-500" /> {t('sched.legendSaturated')} / {t('sched.legendOffline')}</span>
           </div>
         </div>
         <div className="p-6 space-y-4">
           {(stats?.channels ?? []).map((c) => {
-            // 周期利用率 ≈ 实测单次往返 RTT / 采集周期（RTT 由驱动状态 detail 汇报，这里用采样率/预期采样率近似）
-            // 预期采样率 = 每周期每位号 1 次 → 预期 Hz = 位号数 / 周期
-            const expectedHz = (tags: number) => tags / Math.max(0.2, c.pollIntervalMs / 1000);
-            const ratio = c.enabled ? Math.min(1, c.rateHz / Math.max(0.01, expectedHz(c.tags))) : 0;
+            const { ratio, colorClass } = computeCycleUtilization(c);
             return (
               <div key={c.id}>
-                <div className="flex items-center justify-between text-xs mb-1">
+                <div className="flex items-center justify-between text-xs mb-1 gap-2 flex-wrap">
                   <div className="flex items-center gap-2">
                     <span className="font-bold text-slate-700 font-mono">{c.name}</span>
                     <span className="text-slate-400">{c.protocol}</span>
@@ -119,30 +132,35 @@ export default function AcquisitionScheduler() {
                       {c.state}
                     </span>
                   </div>
-                  <span className="font-mono text-slate-500">
+                  <span className="font-mono tabular-nums text-slate-500">
                     {t('sched.channelStats', { rate: c.rateHz, period: c.pollIntervalMs, tags: c.tags })}
                     {c.lastError ? <span className="text-rose-500 ml-2">{c.lastError.slice(0, 40)}</span> : null}
                   </span>
                 </div>
                 {/* FR-M2-07 帧级通讯统计：TX/RX/错误 + 超时率 + 最近通讯/周期延迟 */}
-                <div className="flex items-center gap-3 text-[11px] font-medium text-slate-500 mb-1">
-                  <span className="font-mono">TX {c.tx}</span>
-                  <span className="font-mono">RX {c.rx}</span>
-                  <span className={`font-mono ${c.err > 0 ? 'text-rose-600 font-bold' : ''}`}>
+                <div className="flex items-center gap-3 text-[11px] font-medium text-slate-500 mb-1 flex-wrap">
+                  <span className="font-mono tabular-nums">TX {c.tx}</span>
+                  <span className="font-mono tabular-nums">RX {c.rx}</span>
+                  <span className={`font-mono tabular-nums ${c.err > 0 ? 'text-rose-600 font-bold' : ''}`}>
                     {t('sched.errCount', { n: c.err })}
                   </span>
                   {c.timeoutRate > 0 && (
-                    <span className="font-mono text-amber-600" title={t('sched.errCount', { n: c.err })}>
+                    <span className="font-mono tabular-nums text-amber-600" title={t('sched.errCount', { n: c.err })}>
                       {t('sched.timeoutRate', { pct: (c.timeoutRate * 100).toFixed(1) })}
                     </span>
                   )}
                   <span className="text-slate-400">
                     {c.lastCommAt ? t('sched.lastComm', { time: new Date(c.lastCommAt).toLocaleTimeString() }) : t('sched.noComm')}
                   </span>
-                  {c.avgCycleMs !== undefined && <span className="font-mono text-indigo-600">{c.avgCycleMs} ms/轮</span>}
+                  {c.avgCycleMs !== undefined && (
+                    <span className="font-mono tabular-nums text-indigo-600">{t('sched.msPerCycle', { ms: c.avgCycleMs })}</span>
+                  )}
                 </div>
                 <div className="h-2.5 bg-slate-100 rounded-full overflow-hidden">
-                  <div className={`h-full rounded-full transition-all duration-500 ${barColor(ratio)}`} style={{ width: `${Math.max(2, ratio * 100)}%` }} />
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ${colorClass}`}
+                    style={{ width: `${c.enabled ? Math.max(4, ratio * 100) : 0}%` }}
+                  />
                 </div>
               </div>
             );

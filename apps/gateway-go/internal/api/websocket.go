@@ -31,10 +31,18 @@ type wsTagValue struct {
 type wsClient struct {
 	conn       *websocket.Conn
 	send       chan []byte
+	done       chan struct{}
+	closeOnce  sync.Once
 	mu         sync.RWMutex
 	subscribed bool
 	actor      string
 	role       Role
+}
+
+func (c *wsClient) close() {
+	c.closeOnce.Do(func() {
+		close(c.done)
+	})
 }
 
 type wsHub struct {
@@ -44,6 +52,12 @@ type wsHub struct {
 }
 
 func newWSHub() *wsHub { return &wsHub{clients: make(map[*wsClient]struct{})} }
+
+func (h *wsHub) clientCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.clients)
+}
 
 func (h *wsHub) add(client *wsClient) {
 	h.mu.Lock()
@@ -55,7 +69,7 @@ func (h *wsHub) remove(client *wsClient) {
 	h.mu.Lock()
 	if _, ok := h.clients[client]; ok {
 		delete(h.clients, client)
-		close(client.send)
+		client.close()
 	}
 	h.mu.Unlock()
 }
@@ -78,6 +92,7 @@ func (h *wsHub) broadcast(message any, subscribedOnly bool) {
 	h.mu.RUnlock()
 	for _, client := range clients {
 		select {
+		case <-client.done:
 		case client.send <- data:
 		default:
 			h.dropped.Add(1)
@@ -105,13 +120,13 @@ func (s *Server) websocketHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	client := &wsClient{conn: connection, send: make(chan []byte, 32), actor: actor, role: role}
+	client := &wsClient{conn: connection, send: make(chan []byte, 32), done: make(chan struct{}), actor: actor, role: role}
 	s.ws.add(client)
 	defer s.ws.remove(client)
 	go s.writeWebSocket(client)
 	storageStatus := map[string]any{"engine": "tdengine", "state": "disabled", "queued": 0, "written": 0, "dropped": 0}
-	if s.storage != nil {
-		status := s.storage.Status()
+	if s.storageMgr != nil {
+		status := s.storageMgr.AggregateStatus()
 		storageStatus = map[string]any{"engine": status.Engine, "state": status.State, "queued": status.Queued, "written": status.Written, "dropped": status.Dropped, "error": status.Error}
 	}
 	s.sendWebSocket(client, map[string]any{
@@ -141,19 +156,21 @@ func (s *Server) websocketHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Server) writeWebSocket(client *wsClient) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	defer func() { _ = client.conn.Close() }()
 	for {
 		select {
-		case data, ok := <-client.send:
-			if !ok {
-				return
-			}
+		case <-client.done:
+			return
+		case data := <-client.send:
 			_ = client.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if client.conn.WriteMessage(websocket.TextMessage, data) != nil {
+				client.close()
 				return
 			}
 		case <-ticker.C:
 			_ = client.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if client.conn.WriteMessage(websocket.PingMessage, nil) != nil {
+				client.close()
 				return
 			}
 		}
@@ -190,6 +207,10 @@ func (s *Server) handleWebSocketMessage(client *wsClient, message wsClientMessag
 			err = s.engine.Write(writeCtx, message.TagID, value)
 			cancel()
 			s.recordWriteBy(client.actor, message.TagID, value, err)
+			if err == nil && s.shadowStore != nil {
+				s.shadowStore.SetDesired(message.TagID, wireValue(value), client.actor)
+				s.scheduleShadowPublish()
+			}
 		}
 		result := map[string]any{"type": "write-result", "tagId": message.TagID, "ok": err == nil}
 		if err != nil {
@@ -205,6 +226,7 @@ func (s *Server) sendWebSocket(client *wsClient, message any) {
 		return
 	}
 	select {
+	case <-client.done:
 	case client.send <- data:
 	default:
 	}
@@ -212,8 +234,8 @@ func (s *Server) sendWebSocket(client *wsClient, message any) {
 
 func (s *Server) BroadcastStorageStatus() {
 	status := map[string]any{"engine": "tdengine", "state": "disabled", "queued": 0, "written": 0, "dropped": 0}
-	if s.storage != nil {
-		value := s.storage.Status()
+	if s.storageMgr != nil {
+		value := s.storageMgr.AggregateStatus()
 		status = map[string]any{"engine": value.Engine, "state": value.State, "queued": value.Queued, "written": value.Written, "dropped": value.Dropped, "error": value.Error}
 	}
 	s.ws.broadcast(map[string]any{"type": "storage-status", "status": status}, true)

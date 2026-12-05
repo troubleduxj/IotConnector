@@ -9,16 +9,26 @@ import (
 	"math"
 	"net"
 	"regexp"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
 )
 
-var modbusAddressPattern = regexp.MustCompile(`^([0134])(\d{4})$`)
+var modbusAddressPattern = regexp.MustCompile(`^([0134])(\d{4,5})$`)
 
 type modbusAddress struct {
 	function byte
 	offset   uint16
+}
+
+type modbusExceptionError struct {
+	function byte
+	code     byte
+}
+
+func (e *modbusExceptionError) Error() string {
+	return fmt.Sprintf("Modbus exception function=%d code=%d", e.function, e.code)
 }
 
 // parseModbusAddress maps the project's 1-based notation to zero-based
@@ -72,7 +82,11 @@ func (d *modbusDriver) Start(parent context.Context) error {
 	d.cancel = cancel
 	d.done = make(chan struct{})
 	d.mu.Unlock()
-	go d.loop(ctx, d.done)
+	go func() {
+		defer close(d.done)
+		runPollLoop(ctx, d.channel, 200*time.Millisecond, d.tags, d.Read, d.publish, d.setStatus)
+		d.setStatus(ChannelStatus{ID: d.channel.ID, State: "disabled", Detail: "stopped"})
+	}()
 	return nil
 }
 
@@ -94,6 +108,24 @@ func (d *modbusDriver) Stop(ctx context.Context) error {
 	}
 }
 
+type modbusPlannedTag struct {
+	idx      int
+	tag      Tag
+	addr     modbusAddress
+	regCount uint16
+}
+
+func modbusRegisterCount(dataType string) uint16 {
+	switch dataType {
+	case "Float", "Int32":
+		return 2
+	case "Double":
+		return 4
+	default:
+		return 1
+	}
+}
+
 func (d *modbusDriver) Read(ctx context.Context, tags []Tag) ([]Sample, error) {
 	// Connection-level errors abort the read so the caller's reconnect logic runs.
 	// Anything else (bad address, Modbus exception response, decode error) is a
@@ -103,20 +135,108 @@ func (d *modbusDriver) Read(ctx context.Context, tags []Tag) ([]Sample, error) {
 		return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 			errors.Is(err, net.ErrClosed) || errors.As(err, &netErr)
 	}
-	result := make([]Sample, 0, len(tags))
-	for _, tag := range tags {
+	results := make([]Sample, len(tags))
+	resolved := make([]bool, len(tags))
+	now := time.Now().UnixMilli()
+
+	// Coalesce contiguous FC03/FC04 register tags into batch reads (max gap 8, max span 120 regs).
+	byFn := map[byte][]modbusPlannedTag{}
+	for i, tag := range tags {
+		addr, err := parseModbusAddress(tag.Address)
+		if err != nil {
+			results[i] = Sample{TagID: tag.ID, Quality: QualityBad, SampledAt: now, ReceivedAt: now}
+			resolved[i] = true
+			continue
+		}
+		if addr.function == 3 || addr.function == 4 {
+			byFn[addr.function] = append(byFn[addr.function], modbusPlannedTag{
+				idx: i, tag: tag, addr: addr, regCount: modbusRegisterCount(tag.DataType),
+			})
+		}
+	}
+
+	const maxGap uint16 = 8
+	const maxSpan uint16 = 120
+	for fn, items := range byFn {
+		if len(items) < 2 {
+			continue
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].addr.offset < items[j].addr.offset })
+		for start := 0; start < len(items); {
+			groupStart := items[start].addr.offset
+			groupEnd := groupStart + items[start].regCount
+			end := start + 1
+			for end < len(items) {
+				nextStart := items[end].addr.offset
+				nextEnd := nextStart + items[end].regCount
+				if nextStart > groupEnd+maxGap || nextEnd-groupStart > maxSpan {
+					break
+				}
+				if nextEnd > groupEnd {
+					groupEnd = nextEnd
+				}
+				end++
+			}
+			group := items[start:end]
+			start = end
+			if len(group) < 2 {
+				continue
+			}
+			d.mu.Lock()
+			var data []byte
+			err := d.ensureConnectedLocked(ctx)
+			if err == nil {
+				data, err = d.readLocked(ctx, fn, groupStart, groupEnd-groupStart)
+				if err != nil {
+					var excErr *modbusExceptionError
+					if !errors.As(err, &excErr) {
+						d.closeLocked()
+					}
+				}
+			}
+			d.mu.Unlock()
+			if err != nil {
+				if isConnectionErr(err) {
+					return nil, err
+				}
+				// Exception on batch span -> fall back to per-tag reads to isolate bad tag(s).
+				continue
+			}
+			batchNow := time.Now().UnixMilli()
+			for _, item := range group {
+				byteOff := int(item.addr.offset-groupStart) * 2
+				byteLen := int(item.regCount) * 2
+				if byteOff < 0 || byteOff+byteLen > len(data) {
+					continue
+				}
+				val, derr := decodeModbusValue(data[byteOff:byteOff+byteLen], item.tag.DataType, d.byteOrder)
+				if derr != nil {
+					results[item.idx] = Sample{TagID: item.tag.ID, Quality: QualityBad, SampledAt: batchNow, ReceivedAt: batchNow}
+				} else {
+					results[item.idx] = Sample{TagID: item.tag.ID, Value: val, Quality: QualityGood, SampledAt: batchNow, ReceivedAt: batchNow}
+				}
+				resolved[item.idx] = true
+			}
+		}
+	}
+
+	// Read remaining tags individually (coils, discrete inputs, unbatched registers, or batch fallbacks).
+	for i, tag := range tags {
+		if resolved[i] {
+			continue
+		}
 		value, err := d.readTag(ctx, tag)
-		now := time.Now().UnixMilli()
+		ts := time.Now().UnixMilli()
 		if err != nil {
 			if isConnectionErr(err) {
 				return nil, err
 			}
-			result = append(result, Sample{TagID: tag.ID, Quality: QualityBad, SampledAt: now, ReceivedAt: now})
+			results[i] = Sample{TagID: tag.ID, Quality: QualityBad, SampledAt: ts, ReceivedAt: ts}
 			continue
 		}
-		result = append(result, Sample{TagID: tag.ID, Value: value, Quality: QualityGood, SampledAt: now, ReceivedAt: now})
+		results[i] = Sample{TagID: tag.ID, Value: value, Quality: QualityGood, SampledAt: ts, ReceivedAt: ts}
 	}
-	return result, nil
+	return results, nil
 }
 
 func (d *modbusDriver) Write(ctx context.Context, tag Tag, value Value) error {
@@ -153,6 +273,14 @@ func (d *modbusDriver) Write(ctx context.Context, tag Tag, value Value) error {
 		binary.BigEndian.PutUint32(logical, bits)
 		return d.writeMultipleLocked(ctx, address.offset, wireBytes(logical, d.byteOrder))
 	}
+	if tag.DataType == "Double" {
+		if value.Number == nil {
+			return fmt.Errorf("Double write requires numeric value")
+		}
+		logical := make([]byte, 8)
+		binary.BigEndian.PutUint64(logical, math.Float64bits(*value.Number))
+		return d.writeMultipleLocked(ctx, address.offset, logical)
+	}
 	register := uint16(0)
 	if value.Number != nil {
 		register = uint16(*value.Number)
@@ -164,52 +292,12 @@ func (d *modbusDriver) Write(ctx context.Context, tag Tag, value Value) error {
 
 func (d *modbusDriver) Test(ctx context.Context, tags []Tag) error {
 	if len(tags) == 0 {
-		return fmt.Errorf("Modbus test requires at least one tag")
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.ensureConnectedLocked(ctx)
 	}
 	_, err := d.readTag(ctx, tags[0])
 	return err
-}
-
-func (d *modbusDriver) loop(ctx context.Context, done chan struct{}) {
-	defer close(done)
-	interval := time.Duration(d.channel.PollIntervalMs) * time.Millisecond
-	if interval < 200*time.Millisecond {
-		interval = 200 * time.Millisecond
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	d.setStatus(ChannelStatus{ID: d.channel.ID, State: "connecting"})
-	for {
-		select {
-		case <-ctx.Done():
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "disabled", Detail: "stopped"})
-			return
-		default:
-		}
-		started := time.Now()
-		if samples, err := d.Read(ctx, d.tags); err != nil {
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "offline", Detail: err.Error()})
-		} else {
-			bad := 0
-			for _, sample := range samples {
-				if sample.Quality == QualityBad {
-					bad++
-				}
-				d.publish(sample)
-			}
-			// 单个位号失败不再让整个通道离线（C8），但要在状态里看得到，否则点位读不到却显示一切正常。
-			// 保持 "OK <n>ms" 前缀：引擎靠它统计周期延迟（statusLatency）。
-			detail := fmt.Sprintf("OK %dms", time.Since(started).Milliseconds())
-			if bad > 0 {
-				detail += fmt.Sprintf(", %d/%d tags bad", bad, len(samples))
-			}
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "online", Detail: detail})
-		}
-		select {
-		case <-ctx.Done():
-		case <-ticker.C:
-		}
-	}
 }
 
 func (d *modbusDriver) readTag(ctx context.Context, tag Tag) (Value, error) {
@@ -217,10 +305,7 @@ func (d *modbusDriver) readTag(ctx context.Context, tag Tag) (Value, error) {
 	if err != nil {
 		return Value{}, err
 	}
-	count := uint16(1)
-	if tag.DataType == "Float" || tag.DataType == "Int32" || tag.DataType == "Double" {
-		count = 2
-	}
+	count := modbusRegisterCount(tag.DataType)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if err := d.ensureConnectedLocked(ctx); err != nil {
@@ -228,8 +313,24 @@ func (d *modbusDriver) readTag(ctx context.Context, tag Tag) (Value, error) {
 	}
 	data, err := d.readLocked(ctx, address.function, address.offset, count)
 	if err != nil {
-		d.closeLocked()
+		var excErr *modbusExceptionError
+		if !errors.As(err, &excErr) {
+			d.closeLocked()
+		}
 		return Value{}, err
+	}
+	if address.function == 1 || address.function == 2 {
+		if len(data) < 1 {
+			return Value{}, io.ErrUnexpectedEOF
+		}
+		bit := (data[0] & 0x01) != 0
+		if tag.DataType == "Bool" || tag.DataType == "" {
+			return BoolValue(bit), nil
+		}
+		if bit {
+			return NumberValue(1), nil
+		}
+		return NumberValue(0), nil
 	}
 	return decodeModbusValue(data, tag.DataType, d.byteOrder)
 }
@@ -272,11 +373,14 @@ func (d *modbusDriver) readLocked(ctx context.Context, function byte, offset, co
 	if len(response) < 8 {
 		return nil, io.ErrUnexpectedEOF
 	}
+	if respTID := binary.BigEndian.Uint16(response[0:2]); respTID != d.tid {
+		return nil, fmt.Errorf("Modbus transaction ID mismatch: got %d want %d", respTID, d.tid)
+	}
 	if response[7] == function|0x80 {
 		if len(response) < 9 {
 			return nil, io.ErrUnexpectedEOF
 		}
-		return nil, fmt.Errorf("Modbus exception function=%d code=%d", function, response[8])
+		return nil, &modbusExceptionError{function: function, code: response[8]}
 	}
 	if response[7] != function {
 		return nil, fmt.Errorf("invalid Modbus response")
@@ -376,6 +480,9 @@ func (d *modbusDriver) closeLocked() {
 }
 
 func decodeModbusValue(data []byte, dataType, order string) (Value, error) {
+	if dataType == "Bool" && len(data) == 1 {
+		return BoolValue((data[0] & 0x01) != 0), nil
+	}
 	if len(data) < 2 {
 		return Value{}, io.ErrUnexpectedEOF
 	}
@@ -396,6 +503,11 @@ func decodeModbusValue(data []byte, dataType, order string) (Value, error) {
 			return NumberValue(float64(int32(bits))), nil
 		}
 		return NumberValue(float64(math.Float32frombits(bits))), nil
+	case "Double":
+		if len(data) < 8 {
+			return Value{}, io.ErrUnexpectedEOF
+		}
+		return NumberValue(math.Float64frombits(binary.BigEndian.Uint64(data[:8]))), nil
 	default:
 		return NumberValue(float64(binary.BigEndian.Uint16(data))), nil
 	}

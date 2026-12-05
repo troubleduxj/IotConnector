@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"log"
+	"strings"
 	"sync"
 	"time"
 )
@@ -11,8 +12,9 @@ import (
 // Batch 把各状态存储的写操作合并为定时提交的事务（C3）。
 //
 // 原实现每个样本都重写或 fsync 一次文件；改为写入内存待提交队列，由 Run 每 interval
-// 或积累 maxOps 条时提交一个事务。代价是崩溃时最多丢失一个间隔内的写入，换取写放大
-// 从 O(队列长度) 降到 O(1)。所有存储共用一个 Batch，保证跨表写入顺序与 SQLite 单写者一致。
+// 或积累 maxOps 条时提交一个事务。所有存储共用一个 Batch，保证跨表写入顺序与 SQLite 单写者一致。
+// Phase 2 增加毒丸隔离：当整批事务因非瞬态 SQL 错误失败时，逐条提交以隔离异常语句，
+// 避免单条毒丸数据永久阻塞整个待写队列。
 type Batch struct {
 	db       *DB
 	mu       sync.Mutex
@@ -23,6 +25,7 @@ type Batch struct {
 	maxQueue int
 	dropped  int
 	failures int
+	isolated int
 }
 
 type op struct {
@@ -60,8 +63,25 @@ func (b *Batch) Exec(query string, args ...any) {
 	}
 }
 
+func isTransientSQLiteErr(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "locked") ||
+		strings.Contains(msg, "busy") ||
+		strings.Contains(msg, "timeout") ||
+		strings.Contains(msg, "canceled") ||
+		strings.Contains(msg, "database is closed") ||
+		strings.Contains(msg, "disk full") ||
+		strings.Contains(msg, "readonly")
+}
+
 // Flush 立即提交全部待写操作。读操作若需要看到刚追加的写入，应先调用 Flush。
-// 提交失败时操作放回队首，下次重试。
+// 瞬态错误（如锁冲突、超时）时操作放回队首等待重试；非瞬态 SQL 错误（毒丸语句）逐条隔离并记录日志。
 func (b *Batch) Flush(ctx context.Context) error {
 	if b == nil {
 		return nil
@@ -75,7 +95,11 @@ func (b *Batch) Flush(ctx context.Context) error {
 	if len(pending) == 0 {
 		return nil
 	}
-	if err := b.commit(ctx, pending); err != nil {
+	err := b.commit(ctx, pending)
+	if err == nil {
+		return nil
+	}
+	if isTransientSQLiteErr(ctx, err) {
 		b.mu.Lock()
 		b.ops = append(pending, b.ops...)
 		if over := len(b.ops) - b.maxQueue; over > 0 {
@@ -86,7 +110,39 @@ func (b *Batch) Flush(ctx context.Context) error {
 		b.mu.Unlock()
 		return err
 	}
+	// 非瞬态错误：逐条提交以隔离毒丸语句，让同批其余合法写入继续成功落盘。
+	retryOps, isolatedCount, firstErr := b.commitIndividually(ctx, pending)
+	b.mu.Lock()
+	if len(retryOps) > 0 {
+		b.ops = append(retryOps, b.ops...)
+		if over := len(b.ops) - b.maxQueue; over > 0 {
+			b.ops = b.ops[over:]
+			b.dropped += over
+		}
+		b.failures++
+	}
+	b.isolated += isolatedCount
+	b.mu.Unlock()
+	if len(retryOps) > 0 {
+		return firstErr
+	}
 	return nil
+}
+
+func (b *Batch) commitIndividually(ctx context.Context, ops []op) (retry []op, isolated int, firstErr error) {
+	for i, item := range ops {
+		if err := b.commit(ctx, []op{item}); err != nil {
+			if isTransientSQLiteErr(ctx, err) {
+				return ops[i:], isolated, err
+			}
+			isolated++
+			if firstErr == nil {
+				firstErr = err
+			}
+			log.Printf("db.Batch isolated poison-pill SQL (skipped): err=%v query=%.120s", err, item.query)
+		}
+	}
+	return nil, isolated, firstErr
 }
 
 func (b *Batch) commit(ctx context.Context, ops []op) error {
@@ -150,11 +206,20 @@ func (b *Batch) Stats() (pending, dropped, failures int) {
 	return len(b.ops), b.dropped, b.failures
 }
 
+// Isolated 返回因非瞬态 SQL 错误被隔离丢弃的毒丸语句条数。
+func (b *Batch) Isolated() int {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.isolated
+}
+
 // NextID 返回表中 id 列的最大值，供存储在内存中继续分配显式 id。
-// 显式 id 让“删除已发送的前 N 条”变成按 id 范围删除，不依赖提交时机。
 func (db *DB) NextID(ctx context.Context, table string) (int64, error) {
 	var max sql.NullInt64
-	if err := db.QueryRowContext(ctx, "SELECT MAX(id) FROM "+table).Scan(&max); err != nil {
+	if err := db.RO().QueryRowContext(ctx, "SELECT MAX(id) FROM "+table).Scan(&max); err != nil {
 		return 0, err
 	}
 	return max.Int64, nil

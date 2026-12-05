@@ -137,6 +137,30 @@ export const PROTOCOL_CONFIGS: Record<Protocol, ProtocolMetadata> = {
     standard: 'IETF SNMP v2c (RFC 1905-1907)',
     color: 'text-lime-700 border-lime-400 bg-lime-50',
     bgColor: 'bg-lime-600'
+  },
+  'SQL / RDB': {
+    name: 'SQL / RDB',
+    category: 'IIoT & Cloud',
+    defaultPort: '3306',
+    vendor: 'MySQL / SQL Server / PostgreSQL / Oracle / SQLite',
+    description: 'Pure-Go southbound acquisition from external equipment relational databases (latest row, incremental cursor, key-value, custom SELECT, custom TLS CA, and admin-gated write-back).',
+    sampleAddress: 'col:temperature',
+    addressSyntaxHelp: 'col:<column>[#json.path] (wide table), kv:<tagKey> (EAV vertical table), or sql:<columnAlias> (custom SELECT)',
+    standard: 'SQL-92 / Pure-Go RDB Drivers',
+    color: 'text-teal-700 border-teal-300 bg-teal-50 dark:text-teal-300 dark:border-teal-500/40 dark:bg-teal-500/15',
+    bgColor: 'bg-teal-600'
+  },
+  'HTTP / REST API': {
+    name: 'HTTP / REST API',
+    category: 'IIoT & Cloud',
+    defaultPort: '80',
+    vendor: 'REST / JSON / XML / Webhook',
+    description: 'Pure-Go HTTP/HTTPS polling (endpoint-batched GET/POST, pagination cursor, 5 auth schemes with 401 auto-renewal), Webhook push ingest, and admin-gated write-back.',
+    sampleAddress: '$.data.temperature',
+    addressSyntaxHelp: '$.data.temp | $.items[code=T1].val | /api/v2/power#$.kw | xml:Root/Temp | regex:rpm\\s+([0-9.]+)',
+    standard: 'HTTP/1.1 & HTTPS / RFC 9110',
+    color: 'text-sky-700 border-sky-300 bg-sky-50 dark:text-sky-300 dark:border-sky-500/40 dark:bg-sky-500/15',
+    bgColor: 'bg-sky-600'
   }
 };
 

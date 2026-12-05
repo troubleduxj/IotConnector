@@ -3,10 +3,13 @@ package api
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/factorybridge/iotconnector/gateway-go/internal/db"
@@ -36,11 +39,11 @@ func (st *stateStore) loadHistory(ctx context.Context, legacyPath string) map[st
 		return values
 	}
 	var existing int
-	_ = st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM history_points`).Scan(&existing)
+	_ = st.db.RO().QueryRowContext(ctx, `SELECT COUNT(*) FROM history_points`).Scan(&existing)
 	if existing == 0 && legacyPath != "" {
 		st.importLegacyHistory(ctx, legacyPath)
 	}
-	rows, err := st.db.QueryContext(ctx, `SELECT tag_id, ts, value FROM (
+	rows, err := st.db.RO().QueryContext(ctx, `SELECT tag_id, ts, value FROM (
         SELECT tag_id, ts, value, ROW_NUMBER() OVER (PARTITION BY tag_id ORDER BY ts DESC) AS rn FROM history_points)
         WHERE rn <= ? ORDER BY tag_id, ts`, historyPointsPerTag)
 	if err != nil {
@@ -118,7 +121,7 @@ func (st *stateStore) loadAlarmHistory(ctx context.Context, limit int) []alarmEv
 	if st == nil || st.db == nil {
 		return nil
 	}
-	rows, err := st.db.QueryContext(ctx, `SELECT payload FROM alarm_events ORDER BY ts DESC, rowid DESC LIMIT ?`, limit)
+	rows, err := st.db.RO().QueryContext(ctx, `SELECT payload FROM alarm_events ORDER BY ts DESC, rowid DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil
 	}
@@ -128,35 +131,175 @@ func (st *stateStore) loadAlarmHistory(ctx context.Context, limit int) []alarmEv
 		var payload string
 		var event alarmEvent
 		if rows.Scan(&payload) == nil && json.Unmarshal([]byte(payload), &event) == nil {
+			if event.EventID == "" {
+				event.EventID = event.ID
+			}
 			events = append(events, event)
 		}
 	}
 	return events
 }
 
-// queryAlarmHistory 支持分页，超出内存缓存的旧事件也能查到。
+type alarmHistoryFilter struct {
+	TagID  string
+	State  string
+	Start  int64
+	End    int64
+	Limit  int
+	Offset int
+}
+
+func (st *stateStore) getAlarmEvent(ctx context.Context, eventID string) (alarmEvent, bool, error) {
+	if st == nil || st.db == nil {
+		return alarmEvent{}, false, nil
+	}
+	if err := st.batch.Flush(ctx); err != nil {
+		return alarmEvent{}, false, err
+	}
+	var payload string
+	err := st.db.RO().QueryRowContext(ctx, `SELECT payload FROM alarm_events WHERE id = ?`, eventID).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return alarmEvent{}, false, nil
+	}
+	if err != nil {
+		return alarmEvent{}, false, err
+	}
+	var ev alarmEvent
+	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+		return alarmEvent{}, false, err
+	}
+	if ev.EventID == "" {
+		ev.EventID = ev.ID
+	}
+	return ev, true, nil
+}
+
+// queryAlarmHistory 保留兼容签名，委托给 queryAlarmHistoryFiltered。
 func (st *stateStore) queryAlarmHistory(ctx context.Context, page, pageSize int) ([]alarmEvent, int, error) {
+	return st.queryAlarmHistoryFiltered(ctx, alarmHistoryFilter{Limit: pageSize, Offset: page * pageSize})
+}
+
+// queryAlarmHistoryFiltered 支持按时间范围、位号、状态筛选与 limit/offset 分页。
+func (st *stateStore) queryAlarmHistoryFiltered(ctx context.Context, f alarmHistoryFilter) ([]alarmEvent, int, error) {
 	if err := st.batch.Flush(ctx); err != nil {
 		return nil, 0, err
 	}
-	var total int
-	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM alarm_events`).Scan(&total); err != nil {
-		return nil, 0, err
+	where := []string{}
+	args := []any{}
+	if f.Start > 0 {
+		where = append(where, "ts >= ?")
+		args = append(args, f.Start)
 	}
-	rows, err := st.db.QueryContext(ctx, `SELECT payload FROM alarm_events ORDER BY ts DESC, rowid DESC LIMIT ? OFFSET ?`, pageSize, page*pageSize)
+	if f.End > 0 {
+		where = append(where, "ts <= ?")
+		args = append(args, f.End)
+	}
+	whereSQL := ""
+	if len(where) > 0 {
+		whereSQL = " WHERE " + strings.Join(where, " AND ")
+	}
+	// Fast path when no JSON-level filter (tagId/state) is set.
+	if f.TagID == "" && f.State == "" {
+		var total int
+		if err := st.db.RO().QueryRowContext(ctx, `SELECT COUNT(*) FROM alarm_events`+whereSQL, args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+		qArgs := append(append([]any{}, args...), f.Limit, f.Offset)
+		rows, err := st.db.RO().QueryContext(ctx, `SELECT payload FROM alarm_events`+whereSQL+` ORDER BY ts DESC, rowid DESC LIMIT ? OFFSET ?`, qArgs...)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer rows.Close()
+		events := []alarmEvent{}
+		for rows.Next() {
+			var payload string
+			var event alarmEvent
+			if rows.Scan(&payload) == nil && json.Unmarshal([]byte(payload), &event) == nil {
+				if event.EventID == "" {
+					event.EventID = event.ID
+				}
+				events = append(events, event)
+			}
+		}
+		return events, total, rows.Err()
+	}
+	// JSON-level filtering over the time-bounded window.
+	rows, err := st.db.RO().QueryContext(ctx, `SELECT payload FROM alarm_events`+whereSQL+` ORDER BY ts DESC, rowid DESC`, args...)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
-	events := []alarmEvent{}
+	matched := make([]alarmEvent, 0, f.Limit)
+	total := 0
 	for rows.Next() {
 		var payload string
 		var event alarmEvent
-		if rows.Scan(&payload) == nil && json.Unmarshal([]byte(payload), &event) == nil {
-			events = append(events, event)
+		if rows.Scan(&payload) != nil || json.Unmarshal([]byte(payload), &event) != nil {
+			continue
+		}
+		if event.EventID == "" {
+			event.EventID = event.ID
+		}
+		if f.TagID != "" && event.TagID != f.TagID {
+			continue
+		}
+		if f.State != "" && !strings.EqualFold(event.State, f.State) {
+			continue
+		}
+		if total >= f.Offset && len(matched) < f.Limit {
+			matched = append(matched, event)
+		}
+		total++
+	}
+	return matched, total, rows.Err()
+}
+
+// saveRecipeDownload 将配方下发记录写入独立的 recipe_downloads 表，不污染 config_versions。
+func (st *stateStore) saveRecipeDownload(ctx context.Context, record recipeDownload) error {
+	if st == nil || st.db == nil {
+		return nil
+	}
+	meta, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	okInt := 0
+	if record.OK {
+		okInt = 1
+	}
+	_, err = st.db.ExecContext(ctx,
+		`INSERT INTO recipe_downloads(id, recipe_id, recipe_name, actor, ok, ts, results) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		record.ID, record.RecipeID, record.RecipeName, record.By, okInt, record.At, string(meta))
+	if err != nil {
+		return err
+	}
+	// Keep most recent 500 downloads.
+	_, _ = st.db.ExecContext(ctx,
+		`DELETE FROM recipe_downloads WHERE id NOT IN (SELECT id FROM recipe_downloads ORDER BY ts DESC LIMIT 500)`)
+	return nil
+}
+
+func (st *stateStore) listRecipeDownloads(ctx context.Context, limit int) ([]recipeDownload, error) {
+	if st == nil || st.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := st.db.RO().QueryContext(ctx, `SELECT results FROM recipe_downloads ORDER BY ts DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []recipeDownload{}
+	for rows.Next() {
+		var raw string
+		var item recipeDownload
+		if rows.Scan(&raw) == nil && json.Unmarshal([]byte(raw), &item) == nil {
+			out = append(out, item)
 		}
 	}
-	return events, total, rows.Err()
+	return out, rows.Err()
 }
 
 // prune 按保留期清理历史缓冲与告警事件，并把每个位号的点数裁到上限。由 run 定时调用。

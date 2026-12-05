@@ -36,6 +36,8 @@ type Tag struct {
 	DataType  string
 	Scale     float64
 	Offset    float64
+	EngMin    *float64
+	EngMax    *float64
 }
 
 type Channel struct {
@@ -49,9 +51,10 @@ type Channel struct {
 }
 
 type ChannelStatus struct {
-	ID     string `json:"id"`
-	State  string `json:"state"`
-	Detail string `json:"detail,omitempty"`
+	ID      string `json:"id"`
+	State   string `json:"state"`
+	Detail  string `json:"detail,omitempty"`
+	CycleMs *int64 `json:"cycleMs,omitempty"`
 }
 
 // Driver is the first stable boundary for protocol migration. Implementations

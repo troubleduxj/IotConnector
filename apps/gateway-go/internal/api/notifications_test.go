@@ -91,3 +91,36 @@ func TestWeComNotificationPostsTextMessage(t *testing.T) {
 		t.Fatalf("unexpected WeCom payload: %s", body)
 	}
 }
+
+func TestNotificationChannelEnabledAndSSRFValidation(t *testing.T) {
+	cfg := map[string]any{
+		"enabled":    true,
+		"webhookUrl": "",
+		"dingtalk":   map[string]any{"enabled": false, "webhookUrl": "https://oapi.dingtalk.com/robot/send?access_token=abc"},
+		"wecom":      map[string]any{"enabled": true, "webhookUrl": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc"},
+		"email":      map[string]any{"enabled": false, "host": "smtp.example.com", "to": "ops@example.com"},
+	}
+	if notificationChannelEnabled(cfg, "webhook") {
+		t.Fatal("empty webhookUrl should not be enabled")
+	}
+	if notificationChannelEnabled(cfg, "dingtalk") {
+		t.Fatal("disabled dingtalk channel should not dispatch")
+	}
+	if !notificationChannelEnabled(cfg, "wecom") {
+		t.Fatal("enabled wecom channel should dispatch")
+	}
+	if notificationChannelEnabled(cfg, "email") {
+		t.Fatal("disabled email channel should not dispatch")
+	}
+
+	for _, bad := range []string{
+		"file:///etc/passwd",
+		"ftp://example.com/hook",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://metadata.google.internal/computeMetadata/v1/",
+	} {
+		if err := validateNotificationURL(bad); err == nil {
+			t.Fatalf("expected SSRF/scheme validation error for %q", bad)
+		}
+	}
+}

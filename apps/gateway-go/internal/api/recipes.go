@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/acquisition"
-	"github.com/factorybridge/iotconnector/gateway-go/internal/audit"
 	"net/http"
 	"strings"
 	"time"
@@ -90,6 +89,7 @@ func (s *Server) createRecipe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	s.recordAudit(r, actor(r), "recipe.create", item.ID, map[string]any{"name": item.Name, "items": len(item.Items)})
 	writeJSON(w, 201, item)
 }
 
@@ -136,6 +136,7 @@ func (s *Server) updateRecipe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	s.recordAudit(r, actor(r), "recipe.update", current.ID, map[string]any{"name": current.Name, "version": current.Version})
 	writeJSON(w, 200, current)
 }
 
@@ -166,6 +167,7 @@ func (s *Server) deleteRecipe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	s.recordAudit(r, actor(r), "recipe.delete", r.PathValue("recipeID"), nil)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -182,6 +184,7 @@ func (s *Server) downloadRecipe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]any{"ok": false, "error": "recipe not found"})
 		return
 	}
+	who := actorName(r)
 	results := make([]map[string]any, 0, len(selected.Items))
 	okCount := 0
 	for _, item := range selected.Items {
@@ -196,32 +199,36 @@ func (s *Server) downloadRecipe(w http.ResponseWriter, r *http.Request) {
 			results = append(results, map[string]any{"tagId": item.TagID, "value": item.Value, "ok": false, "error": "tag not found"})
 			continue
 		}
-		err := s.engine.Write(context.Background(), item.TagID, decodeAnyValue(item.Value))
+		writeCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		err := s.engine.Write(writeCtx, item.TagID, decodeAnyValue(item.Value))
+		cancel()
 		if err == nil {
 			okCount++
-			s.shadowStore.SetDesired(item.TagID, item.Value, actorName(r))
+			s.shadowStore.SetDesired(item.TagID, item.Value, who)
 			s.scheduleShadowPublish()
 		}
 		detail := map[string]any{"value": item.Value}
 		if err != nil {
 			detail["error"] = err.Error()
 		}
-		_ = s.audit.Record(auditEvent("recipe.download", selected.Name+": "+tagName, detail))
+		s.recordAudit(r, who, "recipe.download", selected.Name+": "+tagName, detail)
 		entry := map[string]any{"tagId": item.TagID, "name": tagName, "value": item.Value, "ok": err == nil}
 		if err != nil {
 			entry["error"] = err.Error()
 		}
 		results = append(results, entry)
 	}
-	record := recipeDownload{ID: newID("dl_"), RecipeID: selected.ID, RecipeName: selected.Name, Version: selected.Version, At: time.Now().UnixMilli(), By: actorName(r), OK: okCount == len(results), OKCount: okCount, TotalCount: len(results)}
-	s.configMu.Lock()
-	records := s.recipeDownloadsSnapshot()
-	records = append([]recipeDownload{record}, records...)
-	if len(records) > 200 {
-		records = records[:200]
+	record := recipeDownload{ID: newID("dl_"), RecipeID: selected.ID, RecipeName: selected.Name, Version: selected.Version, At: time.Now().UnixMilli(), By: who, OK: okCount == len(results), OKCount: okCount, TotalCount: len(results)}
+	if s.state != nil {
+		_ = s.state.saveRecipeDownload(r.Context(), record)
+	} else {
+		s.recipeDlMu.Lock()
+		s.recipeDownloadsMem = append([]recipeDownload{record}, s.recipeDownloadsMem...)
+		if len(s.recipeDownloadsMem) > 200 {
+			s.recipeDownloadsMem = s.recipeDownloadsMem[:200]
+		}
+		s.recipeDlMu.Unlock()
 	}
-	_ = s.saveRecipeDownloads(records)
-	s.configMu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": record.OK, "results": results})
 }
 
@@ -247,12 +254,21 @@ func decodeAnyValue(value any) acquisition.Value {
 	}
 }
 
-func auditEvent(action, target string, detail map[string]any) audit.Event {
-	return audit.Event{Actor: "api", Action: action, Target: target, Detail: detail}
-}
-
 func (s *Server) recipeDownloads(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.recipeDownloadsSnapshot())
+	if s.state != nil {
+		if items, err := s.state.listRecipeDownloads(r.Context(), 200); err == nil {
+			writeJSON(w, 200, items)
+			return
+		}
+	}
+	s.recipeDlMu.Lock()
+	items := append([]recipeDownload(nil), s.recipeDownloadsMem...)
+	s.recipeDlMu.Unlock()
+	if len(items) == 0 {
+		// Read-only fallback for any pre-Phase-1 records stored in config.Raw
+		items = s.recipeDownloadsSnapshot()
+	}
+	writeJSON(w, 200, items)
 }
 func (s *Server) recipeDownloadsSnapshot() []recipeDownload {
 	items, ok := s.cfg().Raw["recipeDownloads"].([]any)
@@ -263,12 +279,6 @@ func (s *Server) recipeDownloadsSnapshot() []recipeDownload {
 	var out []recipeDownload
 	_ = json.Unmarshal(b, &out)
 	return out
-}
-func (s *Server) saveRecipeDownloads(items []recipeDownload) error {
-	b, _ := json.Marshal(items)
-	var raw []any
-	_ = json.Unmarshal(b, &raw)
-	return s.commitRawLocked("recipeDownloads", raw)
 }
 
 func (s *Server) duplicateRecipe(w http.ResponseWriter, r *http.Request) {
@@ -287,6 +297,7 @@ func (s *Server) duplicateRecipe(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
 				return
 			}
+			s.recordAudit(r, actor(r), "recipe.duplicate", item.ID, map[string]any{"name": item.Name})
 			writeJSON(w, 201, item)
 			return
 		}
@@ -348,5 +359,6 @@ func (s *Server) importRecipe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	s.recordAudit(r, actor(r), "recipe.import", item.ID, map[string]any{"name": item.Name, "items": len(item.Items)})
 	writeJSON(w, 201, item)
 }

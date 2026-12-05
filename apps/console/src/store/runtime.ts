@@ -7,11 +7,11 @@ import type {
   StorageStatus,
   TagValueUpdate,
 } from '../shared';
-import { fetchWsTicket, gatewayUrl, getToken } from '../api';
+import { apiFetch, fetchWsTicket, gatewayUrl, getToken } from '../api';
 
 /**
  * 网关实时数据 store：WebSocket 连接 + 位号最新值缓存。
- * Dashboard 等视图通过 useRuntime 订阅；写操作走 REST（POST /api/tags/:id/write）。
+ * Console 根壳统一 connect/disconnect；各视图通过细粒度 selector 订阅，避免 100ms 批量推送触发整页重渲染。
  */
 
 type ConnState = 'connecting' | 'live' | 'offline';
@@ -26,13 +26,25 @@ interface RuntimeState {
   lastAlarmEvent: AlarmEvent | null;
   alarmSeq: number;
   connect: () => void;
+  disconnect: () => void;
   write: (tagId: string, value: number | string | boolean) => Promise<{ ok: boolean; error?: string }>;
 }
 
 let socket: WebSocket | null = null;
+let connecting = false;
+let shouldReconnect = false;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let retries = 0;
+let connSeq = 0;
 
-export const useRuntime = create<RuntimeState>((set) => ({
+function clearReconnectTimer(): void {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+export const useRuntime = create<RuntimeState>(() => ({
   status: 'connecting',
   liveValues: {},
   channels: {},
@@ -42,99 +54,167 @@ export const useRuntime = create<RuntimeState>((set) => ({
   alarmSeq: 0,
 
   connect: () => {
-    if (socket) return;
-    openSocket();
+    shouldReconnect = true;
+    if (socket || connecting) return;
+    clearReconnectTimer();
+    void openSocketWithTicket();
+  },
+
+  disconnect: () => {
+    shouldReconnect = false;
+    connecting = false;
+    connSeq += 1;
+    retries = 0;
+    clearReconnectTimer();
+    const current = socket;
+    socket = null;
+    if (current) {
+      current.onopen = null;
+      current.onmessage = null;
+      current.onclose = null;
+      current.onerror = null;
+      try {
+        current.close();
+      } catch {
+        // ignore close errors on already-closing sockets
+      }
+    }
+    useRuntime.setState({
+      status: 'offline',
+      liveValues: {},
+      channels: {},
+      storage: null,
+      lastUpdateTs: null,
+      lastAlarmEvent: null,
+    });
   },
 
   write: async (tagId, value) => {
     try {
-      const res = await fetch(gatewayUrl(`/api/tags/${encodeURIComponent(tagId)}/write`), {
+      const res = await apiFetch(`/api/tags/${encodeURIComponent(tagId)}/write`, {
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(getToken() ? { Authorization: `Bearer ${getToken()}` } : {}),
-        },
+        headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ value }),
       });
-      return (await res.json()) as { ok: boolean; error?: string };
+      const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      return { ok: res.ok && body.ok !== false, error: body.error ?? (!res.ok ? `HTTP ${res.status}` : undefined) };
     } catch (e) {
       return { ok: false, error: String(e) };
     }
   },
 }));
 
-function openSocket(): void {
-  void openSocketWithTicket();
-}
-
 // B9：会话令牌不再放进 WebSocket URL（会进代理与访问日志）。先用 Authorization 头换一张
 // 30 秒有效、只能用一次的票据，再用 ?ticket= 建连。网关不支持该接口时回退到 ?token=。
 async function openSocketWithTicket(): Promise<void> {
-  const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const wsURL = new URL(gatewayUrl('/ws'), location.origin);
-  wsURL.protocol = wsProto;
-  const ticket = await fetchWsTicket();
-  if (ticket) {
-    wsURL.searchParams.set('ticket', ticket);
-  } else {
-    const token = getToken();
-    if (token) wsURL.searchParams.set('token', token);
-  }
-  socket = new WebSocket(wsURL.toString());
+  if (!shouldReconnect || socket || connecting) return;
+  connecting = true;
+  const seq = (connSeq += 1);
+  useRuntime.setState({ status: 'connecting' });
 
-  socket.onopen = () => {
-    retries = 0;
-    useRuntime.setState({ status: 'live' });
-    socket?.send(JSON.stringify({ type: 'subscribe' } satisfies ClientMessage));
-  };
+  try {
+    const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const wsURL = new URL(gatewayUrl('/ws'), location.origin);
+    wsURL.protocol = wsProto;
+    const ticket = await fetchWsTicket();
 
-  socket.onmessage = (ev: MessageEvent<string>) => {
-    let msg: ServerMessage;
-    try {
-      msg = JSON.parse(ev.data) as ServerMessage;
-    } catch {
+    // 异步换票期间若已登出或被新一轮建连取代，直接中止，避免泄露孤立连接或触发 InvalidStateError
+    if (!shouldReconnect || seq !== connSeq) {
+      connecting = false;
       return;
     }
-    switch (msg.type) {
-      case 'hello': {
-        const channels: Record<string, ChannelStatus> = {};
-        for (const c of msg.channels) channels[c.id] = c;
-        useRuntime.setState({ channels, storage: msg.storage });
-        break;
-      }
-      case 'tags-batch': {
-        const patch: Record<string, TagValueUpdate> = {};
-        for (const v of msg.values) patch[v.id] = v;
-        useRuntime.setState((s) => ({
-          liveValues: { ...s.liveValues, ...patch },
-          lastUpdateTs: Date.now(),
-        }));
-        break;
-      }
-      case 'channel-status':
-        useRuntime.setState((s) => ({
-          channels: { ...s.channels, [msg.status.id]: msg.status },
-        }));
-        break;
-      case 'storage-status':
-        useRuntime.setState({ storage: msg.status });
-        break;
-      case 'alarm':
-        useRuntime.setState((s) => ({ lastAlarmEvent: msg.event, alarmSeq: s.alarmSeq + 1 }));
-        break;
-      default:
-        break;
-    }
-  };
 
-  socket.onclose = () => {
-    socket = null;
+    if (ticket) {
+      wsURL.searchParams.set('ticket', ticket);
+    } else {
+      const token = getToken();
+      if (token) wsURL.searchParams.set('token', token);
+    }
+
+    const ws = new WebSocket(wsURL.toString());
+    socket = ws;
+    connecting = false;
+
+    ws.onopen = () => {
+      if (socket !== ws || seq !== connSeq) {
+        ws.close();
+        return;
+      }
+      retries = 0;
+      useRuntime.setState({ status: 'live' });
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'subscribe' } satisfies ClientMessage));
+      }
+    };
+
+    ws.onmessage = (ev: MessageEvent<string>) => {
+      if (socket !== ws) return;
+      let msg: ServerMessage;
+      try {
+        msg = JSON.parse(ev.data) as ServerMessage;
+      } catch {
+        return;
+      }
+      switch (msg.type) {
+        case 'hello': {
+          const channels: Record<string, ChannelStatus> = {};
+          for (const c of msg.channels) channels[c.id] = c;
+          useRuntime.setState({ channels, storage: msg.storage });
+          break;
+        }
+        case 'tags-batch': {
+          const patch: Record<string, TagValueUpdate> = {};
+          for (const v of msg.values) patch[v.id] = v;
+          useRuntime.setState((s) => ({
+            liveValues: { ...s.liveValues, ...patch },
+            lastUpdateTs: Date.now(),
+          }));
+          break;
+        }
+        case 'channel-status':
+          useRuntime.setState((s) => ({
+            channels: { ...s.channels, [msg.status.id]: msg.status },
+          }));
+          break;
+        case 'storage-status':
+          useRuntime.setState({ storage: msg.status });
+          break;
+        case 'alarm':
+          useRuntime.setState((s) => ({ lastAlarmEvent: msg.event, alarmSeq: s.alarmSeq + 1 }));
+          break;
+        default:
+          break;
+      }
+    };
+
+    ws.onclose = () => {
+      if (socket === ws) {
+        socket = null;
+      }
+      if (!shouldReconnect || seq !== connSeq) return;
+      useRuntime.setState({ status: 'offline' });
+      retries += 1;
+      clearReconnectTimer();
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void openSocketWithTicket();
+      }, Math.min(5000, 500 * retries));
+    };
+
+    ws.onerror = () => {
+      if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+        ws.close();
+      }
+    };
+  } catch {
+    connecting = false;
+    if (!shouldReconnect || seq !== connSeq) return;
     useRuntime.setState({ status: 'offline' });
     retries += 1;
-    setTimeout(openSocket, Math.min(5000, 500 * retries));
-  };
-
-  socket.onerror = () => {
-    socket?.close();
-  };
+    clearReconnectTimer();
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void openSocketWithTicket();
+    }, Math.min(5000, 500 * retries));
+  }
 }

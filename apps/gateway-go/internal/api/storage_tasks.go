@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/factorybridge/iotconnector/gateway-go/internal/config"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +11,8 @@ import (
 	"time"
 
 	"github.com/factorybridge/iotconnector/gateway-go/internal/acquisition"
+	"github.com/factorybridge/iotconnector/gateway-go/internal/config"
+	"github.com/factorybridge/iotconnector/gateway-go/internal/storage"
 )
 
 func (s *Server) storageTasksSnapshot() []map[string]any {
@@ -155,34 +156,104 @@ func stringValue(value any) string {
 }
 
 type storageTaskEngine struct {
-	host     runtimeHost
-	mu       sync.Mutex
-	timers   map[string]*time.Ticker
-	stop     chan struct{}
-	statsMap map[string]map[string]any
-	last     map[string]float64
-	edge     map[string]bool
+	host       runtimeHost
+	mu         sync.Mutex
+	timers     map[string]*time.Ticker
+	cycleStop  chan struct{}
+	workerStop chan struct{}
+	queue      chan map[string]any
+	closed     bool
+	statsMap   map[string]map[string]any
+	writeTimes map[string][]int64
+	last       map[string]float64
+	edge       map[string]bool
+	condState  map[string]bool
+	ensuredTbl map[string]bool
 }
 
 func newStorageTaskEngine(host runtimeHost) *storageTaskEngine {
-	engine := &storageTaskEngine{host: host, timers: make(map[string]*time.Ticker), stop: make(chan struct{}), statsMap: make(map[string]map[string]any), last: make(map[string]float64), edge: make(map[string]bool)}
+	engine := &storageTaskEngine{
+		host:       host,
+		timers:     make(map[string]*time.Ticker),
+		workerStop: make(chan struct{}),
+		queue:      make(chan map[string]any, 256),
+		statsMap:   make(map[string]map[string]any),
+		writeTimes: make(map[string][]int64),
+		last:       make(map[string]float64),
+		edge:       make(map[string]bool),
+		condState:  make(map[string]bool),
+		ensuredTbl: make(map[string]bool),
+	}
+	go engine.writeWorker()
 	engine.sync()
 	return engine
 }
 
-func (e *storageTaskEngine) sync() {
-	e.mu.Lock()
+func (e *storageTaskEngine) writeWorker() {
+	for {
+		select {
+		case task := <-e.queue:
+			e.writeSnapshot(task)
+		case <-e.workerStop:
+			return
+		}
+	}
+}
+
+func (e *storageTaskEngine) enqueueSnapshot(task map[string]any) {
+	mgr := e.host.storageManager()
+	if mgr == nil || !mgr.HasSnapshotSink() {
+		return
+	}
+	select {
+	case e.queue <- task:
+	case <-e.workerStop:
+	default:
+		// 队列已满时不阻塞采集热路径，计一次丢弃错误
+		e.record(stringValue(task["id"]), false, fmt.Errorf("storage task queue full"))
+	}
+}
+
+func (e *storageTaskEngine) stopCyclesLocked() {
+	if e.cycleStop != nil {
+		close(e.cycleStop)
+		e.cycleStop = nil
+	}
 	for _, timer := range e.timers {
 		timer.Stop()
 	}
 	e.timers = make(map[string]*time.Ticker)
+}
+
+func (e *storageTaskEngine) close() {
+	e.mu.Lock()
+	alreadyClosed := e.closed
+	e.closed = true
+	e.stopCyclesLocked()
+	e.mu.Unlock()
+	if !alreadyClosed {
+		close(e.workerStop)
+	}
+}
+
+func (e *storageTaskEngine) sync() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.stopCyclesLocked()
+	e.ensuredTbl = make(map[string]bool)
+	if e.closed {
+		return
+	}
+	genStop := make(chan struct{})
+	e.cycleStop = genStop
 	tasks := e.host.storageTasksSnapshot()
 	for _, task := range tasks {
 		if !boolValue(task["enabled"], true) || stringValue(task["id"]) == "" {
 			continue
 		}
 		trigger, _ := task["trigger"].(map[string]any)
-		if stringValue(trigger["mode"]) != "cycle" || e.host.storageWriter() == nil || !e.host.storageWriter().Enabled() {
+		mgr := e.host.storageManager()
+		if stringValue(trigger["mode"]) != "cycle" || mgr == nil || !mgr.HasSnapshotSink() {
 			continue
 		}
 		interval := intValue(trigger["intervalMs"], 1000)
@@ -191,27 +262,23 @@ func (e *storageTaskEngine) sync() {
 		}
 		ticker := time.NewTicker(time.Duration(interval) * time.Millisecond)
 		e.timers[stringValue(task["id"])] = ticker
-		go e.runCycle(task, ticker)
+		go e.runCycle(task, ticker, genStop)
 	}
-	e.mu.Unlock()
 }
 
-func (e *storageTaskEngine) runCycle(task map[string]any, ticker *time.Ticker) {
+func (e *storageTaskEngine) runCycle(task map[string]any, ticker *time.Ticker, stop <-chan struct{}) {
 	for {
 		select {
 		case <-ticker.C:
-			e.writeSnapshot(task)
-		case <-e.stop:
+			e.enqueueSnapshot(task)
+		case <-stop:
 			return
 		}
 	}
 }
 
 func (e *storageTaskEngine) onSample(sample acquisition.Sample) {
-	value, ok := sampleNumber(sample)
-	if !ok {
-		return
-	}
+	value, isNum := sampleNumber(sample)
 	for _, task := range e.host.storageTasksSnapshot() {
 		if !boolValue(task["enabled"], true) {
 			continue
@@ -219,17 +286,33 @@ func (e *storageTaskEngine) onSample(sample acquisition.Sample) {
 		trigger, _ := task["trigger"].(map[string]any)
 		switch stringValue(trigger["mode"]) {
 		case "deadband":
-			if stringValue(trigger["tagId"]) != sample.TagID {
+			if !isNum || stringValue(trigger["tagId"]) != sample.TagID {
 				continue
 			}
-			previous, exists := e.last[stringValue(task["id"])]
-			e.last[stringValue(task["id"])] = value
+			taskID := stringValue(task["id"])
+			e.mu.Lock()
+			previous, exists := e.last[taskID]
+			e.last[taskID] = value
+			e.mu.Unlock()
 			if exists && abs(value-previous) >= floatValue(trigger["deadband"], 0) {
-				e.writeSnapshot(task)
+				e.enqueueSnapshot(task)
+			}
+		case "condition":
+			expr := strings.TrimSpace(stringValue(trigger["expression"]))
+			if expr == "" {
+				continue
+			}
+			matched := e.evalCondition(expr)
+			taskID := stringValue(task["id"])
+			e.mu.Lock()
+			prev := e.condState[taskID]
+			e.condState[taskID] = matched
+			e.mu.Unlock()
+			if matched && !prev {
+				e.enqueueSnapshot(task)
 			}
 		case "edge":
 			// Boolean edge triggers are handled by the bool branch below.
-			_ = value
 		}
 	}
 }
@@ -243,26 +326,172 @@ func (e *storageTaskEngine) onBoolSample(sample acquisition.Sample) {
 		if !boolValue(task["enabled"], true) || stringValue(trigger["mode"]) != "edge" || stringValue(trigger["tagId"]) != sample.TagID {
 			continue
 		}
-		previous := e.edge[stringValue(task["id"])]
+		taskID := stringValue(task["id"])
 		current := *sample.Value.Bool
-		e.edge[stringValue(task["id"])] = current
+		e.mu.Lock()
+		previous := e.edge[taskID]
+		e.edge[taskID] = current
+		e.mu.Unlock()
 		direction := stringValue(trigger["edge"])
 		if (direction == "rising" && !previous && current) || (direction == "falling" && previous && !current) {
-			e.writeSnapshot(task)
+			e.enqueueSnapshot(task)
 		}
 	}
 }
 
+func (e *storageTaskEngine) evalCondition(expr string) bool {
+	values := make(map[string]any)
+	eng := e.host.acquisition()
+	if eng != nil {
+		for _, tag := range e.host.cfg().Tags {
+			if val := eng.SnapshotValue(tag.ID); val != nil {
+				values[tag.ID] = val
+				values[tag.Name] = val
+			}
+		}
+	}
+	return evalConditionExpr(expr, values)
+}
+
+// evalConditionExpr evaluates simple industrial boolean expressions combining
+// comparisons (>, >=, <, <=, ==, !=) with && and ||.
+func evalConditionExpr(expr string, values map[string]any) bool {
+	orParts := strings.Split(expr, "||")
+	for _, orPart := range orParts {
+		andParts := strings.Split(orPart, "&&")
+		allTrue := true
+		for _, clause := range andParts {
+			if !evalComparisonClause(strings.TrimSpace(clause), values) {
+				allTrue = false
+				break
+			}
+		}
+		if allTrue && len(andParts) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func evalComparisonClause(clause string, values map[string]any) bool {
+	if clause == "" {
+		return false
+	}
+	for _, op := range []string{">=", "<=", "!=", "==", ">", "<"} {
+		if idx := strings.Index(clause, op); idx > 0 {
+			left := strings.TrimSpace(clause[:idx])
+			right := strings.TrimSpace(clause[idx+len(op):])
+			lv, okL := resolveConditionOperand(left, values)
+			rv, okR := resolveConditionOperand(right, values)
+			if !okL || !okR {
+				return false
+			}
+			return compareConditionValues(lv, rv, op)
+		}
+	}
+	// Bare boolean tag/literal
+	if v, ok := resolveConditionOperand(clause, values); ok {
+		if b, isBool := v.(bool); isBool {
+			return b
+		}
+		if n, isNum := v.(float64); isNum {
+			return n != 0
+		}
+	}
+	return false
+}
+
+func resolveConditionOperand(token string, values map[string]any) (any, bool) {
+	if v, ok := values[token]; ok {
+		return v, true
+	}
+	lower := strings.ToLower(token)
+	if lower == "true" {
+		return true, true
+	}
+	if lower == "false" {
+		return false, true
+	}
+	if len(token) >= 2 && ((token[0] == '\'' && token[len(token)-1] == '\'') || (token[0] == '"' && token[len(token)-1] == '"')) {
+		return token[1 : len(token)-1], true
+	}
+	if n, err := strconv.ParseFloat(token, 64); err == nil {
+		return n, true
+	}
+	return nil, false
+}
+
+func compareConditionValues(lv, rv any, op string) bool {
+	ln, lok := toConditionFloat(lv)
+	rn, rok := toConditionFloat(rv)
+	if lok && rok {
+		switch op {
+		case ">":
+			return ln > rn
+		case ">=":
+			return ln >= rn
+		case "<":
+			return ln < rn
+		case "<=":
+			return ln <= rn
+		case "==":
+			return ln == rn
+		case "!=":
+			return ln != rn
+		}
+	}
+	ls, rs := fmt.Sprint(lv), fmt.Sprint(rv)
+	switch op {
+	case "==":
+		return ls == rs
+	case "!=":
+		return ls != rs
+	default:
+		return false
+	}
+}
+
+func toConditionFloat(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case int:
+		return float64(x), true
+	case bool:
+		if x {
+			return 1, true
+		}
+		return 0, true
+	default:
+		return 0, false
+	}
+}
+
+func tdColumnType(dataType string) string {
+	switch strings.ToLower(dataType) {
+	case "bool":
+		return "BOOL"
+	case "string":
+		return "NCHAR(256)"
+	default:
+		return "DOUBLE"
+	}
+}
+
 func (e *storageTaskEngine) writeSnapshot(task map[string]any) {
-	if e.host.storageWriter() == nil || !e.host.storageWriter().Enabled() {
+	mgr := e.host.storageManager()
+	if mgr == nil {
 		return
 	}
 	mappings, _ := task["mappings"].([]any)
 	if len(mappings) == 0 {
 		return
 	}
-	columns := []string{"ts"}
-	values := []string{"now"}
+	tagTypes := make(map[string]string, len(e.host.cfg().Tags))
+	for _, t := range e.host.cfg().Tags {
+		tagTypes[t.ID] = t.DataType
+	}
+	fields := make([]storage.SnapshotField, 0, len(mappings))
 	for _, raw := range mappings {
 		mapping, _ := raw.(map[string]any)
 		column := sanitizeSQLName(stringValue(mapping["column"]))
@@ -270,24 +499,38 @@ func (e *storageTaskEngine) writeSnapshot(task map[string]any) {
 		if column == "" || tagID == "" {
 			continue
 		}
-		columns = append(columns, "`"+column+"`")
-		value := e.host.acquisition().SnapshotValue(tagID)
-		values = append(values, sqlValue(value))
+		fields = append(fields, storage.SnapshotField{
+			Column:   column,
+			DataType: tagTypes[tagID],
+			Value:    e.host.acquisition().SnapshotValue(tagID),
+		})
 	}
-	if len(columns) == 1 {
+	if len(fields) == 0 {
 		return
 	}
 	table := sanitizeSQLName(stringValue(task["tableName"]))
 	if table == "" {
+		table = sanitizeSQLName(stringValue(task["table"]))
+	}
+	if table == "" {
 		return
 	}
+	batchID := ""
+	if batchTagID := strings.TrimSpace(stringValue(task["batchTagId"])); batchTagID != "" {
+		if v := e.host.acquisition().SnapshotValue(batchTagID); v != nil {
+			batchID = fmt.Sprint(v)
+		}
+	}
+	rec := storage.SnapshotRecord{
+		Table:     table,
+		Timestamp: time.Now().UnixMilli(),
+		BatchID:   batchID,
+		Fields:    fields,
+	}
+	targetSinkIDs := extractTaskTargetSinkIDs(task)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := e.host.storageWriter().Execute(ctx, fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s.%s (ts TIMESTAMP, %s)", sanitizeSQLName(e.host.storageDB()), table, strings.Join(columns[1:], " DOUBLE, ")+" DOUBLE")); err != nil {
-		e.record(stringValue(task["id"]), false, err)
-		return
-	}
-	if err := e.host.storageWriter().Execute(ctx, fmt.Sprintf("INSERT INTO %s.%s (%s) VALUES (%s)", sanitizeSQLName(e.host.storageDB()), table, strings.Join(columns, ","), strings.Join(values, ","))); err != nil {
+	if err := mgr.WriteSnapshot(ctx, targetSinkIDs, rec); err != nil {
 		e.record(stringValue(task["id"]), false, err)
 		return
 	}
@@ -295,10 +538,10 @@ func (e *storageTaskEngine) writeSnapshot(task map[string]any) {
 }
 
 func (s *Server) storageDB() string {
-	if s.storage == nil {
+	if s.storageMgr == nil {
 		return "factory_bridge"
 	}
-	_, database := s.storage.ConfigSummary()
+	_, database := s.storageMgr.DefaultConfigSummary()
 	if database == "" {
 		return "factory_bridge"
 	}
@@ -314,8 +557,17 @@ func (e *storageTaskEngine) record(id string, success bool, err error) {
 		e.statsMap[id] = stat
 	}
 	if success {
+		nowMs := time.Now().UnixMilli()
 		stat["writes"] = intValue(stat["writes"], 0) + 1
-		stat["lastWriteAt"] = time.Now().UnixMilli()
+		stat["lastWriteAt"] = nowMs
+		cutoff := nowMs - 60_000
+		times := append(e.writeTimes[id], nowMs)
+		start := 0
+		for start < len(times) && times[start] < cutoff {
+			start++
+		}
+		e.writeTimes[id] = times[start:]
+		stat["ratePerMin"] = len(e.writeTimes[id])
 	} else {
 		stat["errors"] = intValue(stat["errors"], 0) + 1
 		if err != nil {
@@ -327,9 +579,19 @@ func (e *storageTaskEngine) record(id string, success bool, err error) {
 func (e *storageTaskEngine) stats() map[string]map[string]any {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	nowMs := time.Now().UnixMilli()
+	cutoff := nowMs - 60_000
 	out := make(map[string]map[string]any, len(e.statsMap))
 	for id, stat := range e.statsMap {
-		out[id] = cloneMap(stat)
+		cloned := cloneMap(stat)
+		times := e.writeTimes[id]
+		start := 0
+		for start < len(times) && times[start] < cutoff {
+			start++
+		}
+		e.writeTimes[id] = times[start:]
+		cloned["ratePerMin"] = len(e.writeTimes[id])
+		out[id] = cloned
 	}
 	for _, task := range e.host.storageTasksSnapshot() {
 		id := stringValue(task["id"])

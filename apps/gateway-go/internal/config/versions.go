@@ -110,6 +110,26 @@ func (s *Store) insertVersion(ctx context.Context, body []byte, actor string) er
 	return tx.Commit()
 }
 
+const mirrorDigestKey = "config.mirror.sha256"
+
+func (s *Store) saveMirrorDigest(ctx context.Context, sum string) {
+	if !s.dbEnabled() || sum == "" {
+		return
+	}
+	_, _ = s.db.ExecContext(ctx, `INSERT INTO kv(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, mirrorDigestKey, sum)
+}
+
+func (s *Store) loadMirrorDigest(ctx context.Context) string {
+	if !s.dbEnabled() {
+		return ""
+	}
+	var sum string
+	if s.db.QueryRowContext(ctx, `SELECT value FROM kv WHERE key = ?`, mirrorDigestKey).Scan(&sum) == nil {
+		return sum
+	}
+	return ""
+}
+
 // loadDB 是启用数据库时的 Load。
 func (s *Store) loadDB() (Config, error) {
 	ctx := context.Background()
@@ -135,6 +155,7 @@ func (s *Store) loadDB() (Config, error) {
 		if err := s.insertVersion(ctx, body, "import:config.json"); err != nil {
 			return Config{}, err
 		}
+		s.saveMirrorDigest(ctx, digest(body))
 		return parse(body)
 	}
 
@@ -142,24 +163,39 @@ func (s *Store) loadDB() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("latest config version is unreadable: %w", err)
 	}
+	dbSum := digest(dbBody)
 	if haveFile && fileErr == nil {
 		fileBody, err := encodeBody(fileCfg)
 		if err != nil {
 			return Config{}, err
 		}
+		fileSum := digest(fileBody)
 		if !bytes.Equal(fileBody, dbBody) {
+			// Guard against stale mirror after a previous failed disk write: if config.json
+			// still equals the last recorded mirror digest (not an external manual edit),
+			// keep the newer DB version and rewrite the mirror instead of reverting.
+			lastMirror := s.loadMirrorDigest(ctx)
+			if lastMirror != "" && fileSum == lastMirror {
+				if err := s.writeFile(dbCfg); err == nil {
+					s.saveMirrorDigest(ctx, dbSum)
+				}
+				return dbCfg, nil
+			}
 			if err := s.insertVersion(ctx, fileBody, "import:config.json"); err != nil {
 				return Config{}, err
 			}
+			s.saveMirrorDigest(ctx, fileSum)
 			s.importedEdit = true
 			return parse(fileBody)
 		}
+		s.saveMirrorDigest(ctx, dbSum)
 		return dbCfg, nil
 	}
 	// 镜像缺失或损坏：以库为准并重写。
 	if err := s.writeFile(dbCfg); err != nil {
 		return Config{}, err
 	}
+	s.saveMirrorDigest(ctx, dbSum)
 	return dbCfg, nil
 }
 
@@ -200,4 +236,46 @@ func (s *Store) VersionBody(ctx context.Context, version int64) (string, error) 
 		return "", fmt.Errorf("config version %d not found", version)
 	}
 	return body, err
+}
+
+// Rollback 将指定历史版本恢复为新的最新版本（保留完整追加历史），并更新 config.json 镜像。
+func (s *Store) Rollback(ctx context.Context, version int64, actor string) (Config, error) {
+	body, err := s.VersionBody(ctx, version)
+	if err != nil {
+		return Config{}, err
+	}
+	normBody, cfg, err := canonical([]byte(body))
+	if err != nil {
+		return Config{}, fmt.Errorf("parse version %d: %w", version, err)
+	}
+	if actor == "" {
+		actor = "rollback"
+	}
+	// Always append a new audit-preserving version entry even if content matches another past version.
+	sum := digest(normBody)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Config{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO config_versions(saved_at, actor, sha256, body) VALUES (?, ?, ?, ?)`,
+		time.Now().UnixMilli(), fmt.Sprintf("rollback:%s:v%d", actor, version), sum, string(normBody)); err != nil {
+		_ = tx.Rollback()
+		return Config{}, fmt.Errorf("record rollback version: %w", err)
+	}
+	keep := s.keepVersions
+	if keep <= 0 {
+		keep = DefaultKeepVersions
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM config_versions WHERE version <= (SELECT MAX(version) FROM config_versions) - ?`, keep); err != nil {
+		_ = tx.Rollback()
+		return Config{}, fmt.Errorf("prune config versions: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Config{}, err
+	}
+	if err := s.writeFile(cfg); err != nil {
+		return Config{}, err
+	}
+	s.saveMirrorDigest(ctx, sum)
+	return cfg, nil
 }

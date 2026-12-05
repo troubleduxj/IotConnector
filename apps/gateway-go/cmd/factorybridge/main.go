@@ -5,6 +5,8 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -21,6 +23,7 @@ import (
 	"github.com/factorybridge/iotconnector/gateway-go/internal/audit"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/config"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/db"
+	"github.com/factorybridge/iotconnector/gateway-go/internal/logging"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/northbound"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/storage"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/version"
@@ -35,7 +38,24 @@ func runGateway(opts runOptions) int {
 
 // runGatewayContext 运行网关直到 ctx 结束。Windows 服务由 SCM 的停止请求取消 ctx。
 func runGatewayContext(ctx context.Context, opts runOptions) int {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: opts.logLevel}))
+	var logOut io.Writer = os.Stdout
+	logPath := strings.TrimSpace(opts.logFile)
+	if logPath == "" && os.Getenv("FB_SERVICE") == "1" {
+		logPath = filepath.Join(opts.dataDir, "logs", "gateway.log")
+	}
+	if logPath != "" {
+		if rot, err := logging.NewRotatingWriter(logPath, logging.DefaultMaxBytes, logging.DefaultMaxBackups); err == nil {
+			defer rot.Close()
+			if os.Getenv("FB_SERVICE") == "1" {
+				logOut = rot
+			} else {
+				logOut = io.MultiWriter(os.Stdout, rot)
+			}
+			log.SetOutput(logOut)
+		}
+	}
+	logger := slog.New(slog.NewTextHandler(logOut, &slog.HandlerOptions{Level: opts.logLevel}))
+	slog.SetDefault(logger)
 	dataDir := opts.dataDir
 	port := opts.port
 
@@ -94,20 +114,27 @@ func runGatewayContext(ctx context.Context, opts runOptions) int {
 		return exitConfig
 	}
 	queueFile := ""
+	alarmQueueFile := ""
 	if tdengineURL != "" {
 		queueFile = filepath.Join(dataDir, "outbox.json")
+		alarmQueueFile = filepath.Join(dataDir, "alarm-outbox.json")
 	}
-	storageWriter := storage.New(storage.Config{
-		State: stateBatch, StateDB: database,
-		URL: tdengineURL, User: setting("tdengineUser", "root"), Password: tdenginePass,
-		Database: setting("tdengineDB", "factory_bridge"), SuperTable: setting("tdengineStable", "st_factory_equipment"),
-		QueueFile: queueFile, AlarmQueueFile: func() string {
-			if queueFile == "" {
-				return ""
-			}
-			return filepath.Join(dataDir, "alarm-outbox.json")
-		}(),
-		MaxQueue: settingInt("outboxMax", 100000),
+	maxQueue := settingInt("outboxMax", 100000)
+	envSink := storage.EnvSinkFromWriterConfig(storage.Config{
+		URL:        tdengineURL,
+		User:       setting("tdengineUser", "root"),
+		Password:   tdenginePass,
+		Database:   setting("tdengineDB", "factory_bridge"),
+		SuperTable: setting("tdengineStable", "st_factory_equipment"),
+		MaxQueue:   maxQueue,
+	})
+	storageMgr := storage.NewManager(storage.ManagerOptions{
+		Deps:                 storage.RuntimeDeps{StateDB: database, State: stateBatch, DataDir: dataDir},
+		Initial:              storage.SinkConfigsFromRaw(cfg.Raw["databases"]),
+		EnvBootstrap:         envSink,
+		LegacyQueueFile:      queueFile,
+		LegacyAlarmQueueFile: alarmQueueFile,
+		DefaultMaxQueue:      maxQueue,
 	})
 	auditLogger := audit.NewDB(database, filepath.Join(dataDir, "audit.jsonl"))
 	if opts.dev {
@@ -137,9 +164,10 @@ func runGatewayContext(ctx context.Context, opts runOptions) int {
 			HistoryFile:    filepath.Join(dataDir, "history.jsonl"),
 			Audit:          auditLogger,
 			ConfigStore:    store,
-			Storage:        storageWriter,
+			StorageManager: storageMgr,
 			ShadowFile:     filepath.Join(dataDir, "shadow.json"),
 			CORSOrigins:    splitCSV(setting("corsOrigins", "")),
+			ListenPort:     port,
 		},
 	)
 	northboundPublisher := northbound.NewDB(northbound.ConfigFromRaw(cfg.Raw["northbound"]), database, stateBatch, filepath.Join(dataDir, "northbound.json"), toAcquisitionChannels(cfg), toAcquisitionTags(cfg))
@@ -201,7 +229,7 @@ func runGatewayContext(ctx context.Context, opts runOptions) int {
 			select {
 			case <-ticker.C:
 				flushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				_ = storageWriter.Flush(flushCtx)
+				storageMgr.FlushAll(flushCtx)
 				cancel()
 				serverHandler.BroadcastStorageStatus()
 			case <-ctx.Done():
@@ -292,6 +320,7 @@ func toAcquisitionTags(cfg config.Config) []acquisition.Tag {
 		tags = append(tags, acquisition.Tag{
 			ID: tag.ID, ChannelID: tag.ChannelID, Name: tag.Name, Address: tag.Address,
 			DataType: tag.DataType, Scale: tag.Scale, Offset: tag.Offset,
+			EngMin: tag.EngMin, EngMax: tag.EngMax,
 		})
 	}
 	return tags

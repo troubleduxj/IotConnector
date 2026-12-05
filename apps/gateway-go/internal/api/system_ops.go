@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,10 +18,8 @@ import (
 
 const configBackupFormat = "factorybridge-config@1"
 
-var storageDBNamePattern = regexp.MustCompile(`[^A-Za-z0-9_]`)
-
 // resetRawKeys 是恢复出厂时清空的顶层键；用户与会话存放在 SQLite，不在配置中。
-var resetRawKeys = []string{"alarms", "storageTasks", "recipes", "recipeDownloads", "scripts"}
+var resetRawKeys = []string{"alarms", "storageTasks", "recipes", "recipeDownloads", "scripts", "databases"}
 
 func (s *Server) configBackup(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfg()
@@ -170,7 +168,7 @@ func (s *Server) factoryReset(w http.ResponseWriter, r *http.Request) {
 
 	storagePurged := false
 	storagePurgeError := ""
-	if body.PurgeStorage && s.storage != nil && s.storage.Enabled() {
+	if body.PurgeStorage && s.storageMgr != nil && s.storageMgr.HasEnabledExternal() {
 		if err := s.purgeStorage(r.Context()); err != nil {
 			storagePurgeError = err.Error()
 		} else {
@@ -182,22 +180,14 @@ func (s *Server) factoryReset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "storagePurged": storagePurged, "storagePurgeError": storagePurgeError})
 }
 
-// purgeStorage 删除时序库并重新初始化空库。数据库名只保留 [A-Za-z0-9_]。
+// purgeStorage 删除所有支持 Purge 的启用外部时序库并重新初始化空库。
 func (s *Server) purgeStorage(parent context.Context) error {
-	_, database := s.storage.ConfigSummary()
-	name := storageDBNamePattern.ReplaceAllString(database, "")
-	if name == "" {
-		return fmt.Errorf("storage database name is empty after sanitizing")
+	if s.storageMgr == nil {
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
-	if err := s.storage.Execute(ctx, "DROP DATABASE IF EXISTS "+name); err != nil {
-		return fmt.Errorf("drop database: %w", err)
-	}
-	if err := s.storage.Init(ctx); err != nil {
-		return fmt.Errorf("init storage: %w", err)
-	}
-	return nil
+	return s.storageMgr.PurgeExternalData(ctx)
 }
 
 func (s *Server) rebalanceScheduler(w http.ResponseWriter, r *http.Request) {
@@ -214,6 +204,63 @@ func (s *Server) rebalanceScheduler(w http.ResponseWriter, r *http.Request) {
 	}
 	s.recordAudit(r, actor(r), "scheduler.rebalance", "engine", map[string]any{"reloaded": reloaded})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reloaded": reloaded})
+}
+
+func (s *Server) configVersions(w http.ResponseWriter, r *http.Request) {
+	if s.configStore == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "versions": []config.Version{}})
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	versions, err := s.configStore.Versions(r.Context(), limit)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "versions": []config.Version{}, "note": err.Error()})
+		return
+	}
+	if versions == nil {
+		versions = []config.Version{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "versions": versions})
+}
+
+func (s *Server) rollbackConfigVersion(w http.ResponseWriter, r *http.Request) {
+	if s.configStore == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"ok": false, "error": "config store is not configured"})
+		return
+	}
+	ver, err := strconv.ParseInt(r.PathValue("version"), 10, 64)
+	if err != nil || ver <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid version number"})
+		return
+	}
+	s.configMu.Lock()
+	cfg, err := s.configStore.Rollback(r.Context(), ver, actor(r))
+	if err == nil {
+		next := cfg.Clone()
+		s.cfgPtr.Store(&next)
+	}
+	s.configMu.Unlock()
+	if err != nil {
+		status := http.StatusInternalServerError
+		if strings.Contains(err.Error(), "not found") {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_, _ = s.engine.Apply(r.Context(), engineChannels(cfg), engineTags(cfg))
+	s.resyncDependentEngines()
+	s.recordAudit(r, actor(r), "config.rollback", fmt.Sprintf("v%d", ver), map[string]any{
+		"version": ver, "channels": len(cfg.Channels), "tags": len(cfg.Tags),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"version": ver,
+		"counts":  map[string]any{"channels": len(cfg.Channels), "tags": len(cfg.Tags)},
+	})
 }
 
 // resyncDependentEngines 在配置整体替换后，让依赖配置的运行时组件重新加载。

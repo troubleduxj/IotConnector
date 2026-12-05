@@ -38,6 +38,7 @@ func (s *Server) updateNotifications(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	s.recordAudit(r, actor(r), "notifications.update", "notifications", map[string]any{"enabled": current["enabled"]})
 	writeJSON(w, http.StatusOK, redactSecrets(current))
 }
 
@@ -82,9 +83,35 @@ func mergeMap(target, patch map[string]any) {
 	}
 }
 
-func postNotification(ctx context.Context, url string, body any) error {
+func validateNotificationURL(raw string) error {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("invalid notification URL: %w", err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return fmt.Errorf("notification URL scheme must be http or https")
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if host == "" {
+		return fmt.Errorf("notification URL host is required")
+	}
+	if host == "metadata.google.internal" || host == "metadata.goog" {
+		return fmt.Errorf("notification URL host is blocked")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("notification URL target IP is blocked")
+		}
+	}
+	return nil
+}
+
+func postNotification(ctx context.Context, targetURL string, body any) error {
+	if err := validateNotificationURL(targetURL); err != nil {
+		return err
+	}
 	payload, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -100,8 +127,21 @@ func postNotification(ctx context.Context, url string, body any) error {
 	return nil
 }
 
+func notificationChannelEnabled(cfg map[string]any, channel string) bool {
+	switch channel {
+	case "webhook":
+		return strings.TrimSpace(stringValue(cfg["webhookUrl"])) != ""
+	case "dingtalk", "wecom", "email":
+		nested, _ := cfg[channel].(map[string]any)
+		enabled, _ := nested["enabled"].(bool)
+		return enabled
+	default:
+		return false
+	}
+}
+
 func (s *Server) dispatchNotification(event alarmEvent) {
-	if event.State != "Active" {
+	if event.State != "Active" && event.State != "Cleared" {
 		return
 	}
 	cfg := s.notificationConfig()
@@ -109,8 +149,19 @@ func (s *Server) dispatchNotification(event alarmEvent) {
 	if !enabled {
 		return
 	}
+	if event.State == "Cleared" {
+		if notifyClear, has := cfg["notifyOnClear"].(bool); has && !notifyClear {
+			return
+		}
+	}
+	if strings.TrimSpace(event.Message) == "" {
+		event.Message = fmt.Sprintf("[%s] %s (%s) = %.4g (阈值 %.4g)", event.State, event.TagName, event.Kind, event.Value, event.Threshold)
+	}
 	channels := []string{"webhook", "dingtalk", "wecom", "email"}
 	for _, channel := range channels {
+		if !notificationChannelEnabled(cfg, channel) {
+			continue
+		}
 		channel := channel
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

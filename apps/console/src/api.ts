@@ -1,13 +1,20 @@
 /**
  * 网关 REST API 客户端（经 Vite 代理 /api → gateway）。
  * 认证：令牌存 localStorage，全部请求自动附带 Authorization；401 触发全局登出事件。
+ * 统一经 apiJson / apiVoid 校验 HTTP 状态码，并将路径参数做 encodeURIComponent。
  */
 
-import type { AlarmEvent, NotificationConfig } from './shared';
-export type { AlarmEvent };
+import type {
+  AlarmEvent,
+  AlarmRule,
+  NotificationConfig,
+  Recipe,
+  RecipeDownloadRecord,
+} from './shared';
+export type { AlarmEvent, AlarmRule, NotificationConfig, Recipe, RecipeDownloadRecord };
 
 const TOKEN_KEY = 'fb_token';
-const GATEWAY_URL = (import.meta.env.VITE_GATEWAY_URL as string | undefined)?.replace(/\/$/, '') ?? '';
+const GATEWAY_URL = (import.meta.env?.VITE_GATEWAY_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 export type ConsoleRole = 'admin' | 'engineer' | 'operator' | 'viewer';
 export interface ConsoleUser {
   id: string;
@@ -15,16 +22,31 @@ export interface ConsoleUser {
   role: ConsoleRole;
 }
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  details?: string[];
+  constructor(message: string, status: number, code?: string, details?: string[]) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
 export function getToken(): string | null {
+  if (typeof localStorage === 'undefined') return null;
   return localStorage.getItem(TOKEN_KEY);
 }
 
 export function setToken(token: string | null): void {
+  if (typeof localStorage === 'undefined') return;
   if (token) localStorage.setItem(TOKEN_KEY, token);
   else localStorage.removeItem(TOKEN_KEY);
 }
 
-/** Optional direct Go/Node gateway target for cutover testing; empty keeps same-origin proxy behavior. */
+/** Optional direct Go gateway target for cutover testing; empty keeps same-origin proxy behavior. */
 export function gatewayUrl(path: string): string {
   return GATEWAY_URL ? `${GATEWAY_URL}${path}` : path;
 }
@@ -45,17 +67,64 @@ export async function fetchWsTicket(): Promise<string | null> {
 /** 401 时由 apiFetch 派发，App 捕获后切回登录页 */
 export const AUTH_EXPIRED_EVENT = 'fb-auth-expired';
 
-async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
+export async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
   const token = getToken();
   const headers = new Headers(init?.headers);
   if (token) headers.set('Authorization', `Bearer ${token}`);
   const res = await fetch(gatewayUrl(url), { ...init, headers });
   if (res.status === 401 && getToken()) {
     setToken(null);
-    window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+    }
   }
   return res;
 }
+
+async function parseError(res: Response, fallback: string): Promise<ApiError> {
+  const body = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    code?: string;
+    details?: string[];
+  };
+  const parts = [body.error, ...(body.details ?? []).slice(0, 5)].filter(Boolean);
+  let msg = parts.join('\n');
+  if (!msg) {
+    msg = res.status === 403 ? '权限不足 (HTTP 403)' : `${fallback} (HTTP ${res.status})`;
+  }
+  return new ApiError(msg, res.status, body.code, body.details);
+}
+
+/** 统一 JSON 请求：自动校验 res.ok，失败抛出带 HTTP 状态与服务端明细的 ApiError。 */
+export async function apiJson<T>(url: string, init?: RequestInit, fallback = '请求失败'): Promise<T> {
+  const res = await apiFetch(url, init);
+  if (!res.ok) {
+    throw await parseError(res, fallback);
+  }
+  return (await res.json()) as T;
+}
+
+/** 统一无返回体写请求（DELETE / POST 触发类）：自动校验 res.ok。 */
+export async function apiVoid(url: string, init?: RequestInit, fallback = '操作失败'): Promise<void> {
+  const res = await apiFetch(url, init);
+  if (!res.ok) {
+    throw await parseError(res, fallback);
+  }
+}
+
+const enc = (segment: string | number): string => encodeURIComponent(String(segment));
+
+const jsonPut = (body: unknown): RequestInit => ({
+  method: 'PUT',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(body),
+});
+
+const jsonPost = (body: unknown): RequestInit => ({
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(body),
+});
 
 export interface HistoryPoint {
   t: string;
@@ -63,6 +132,8 @@ export interface HistoryPoint {
   min: number;
   max: number;
   n: number;
+  quality?: string;
+  strVal?: string;
 }
 
 export interface HistoryStats {
@@ -89,6 +160,7 @@ export interface HistorySeries {
 
 export interface HistoryResponse {
   ok: boolean;
+  source?: string;
   start: number;
   end: number;
   intervalSec: number;
@@ -102,6 +174,7 @@ export async function fetchHistory(
   end: number,
   intervalSec?: number,
   signal?: AbortSignal,
+  sinkId?: string,
 ): Promise<HistoryResponse> {
   const params = new URLSearchParams({
     tagIds: tagIds.join(','),
@@ -109,30 +182,15 @@ export async function fetchHistory(
     end: String(end),
   });
   if (intervalSec) params.set('interval', String(intervalSec));
-  const res = await apiFetch(`/api/history?${params.toString()}`, { signal });
-  const body = (await res.json()) as HistoryResponse;
-  if (!res.ok || !body.ok) {
-    throw new Error(body.error ?? `history query failed (HTTP ${res.status})`);
+  if (sinkId) params.set('sinkId', sinkId);
+  const body = await apiJson<HistoryResponse>(`/api/history?${params.toString()}`, { signal }, '历史数据查询失败');
+  if (!body.ok) {
+    throw new ApiError(body.error ?? '历史数据查询失败', 500);
   }
   return body;
 }
 
 // ===== 告警（PRD FR-M10-01）=====
-
-export interface AlarmRule {
-  id: string;
-  tagId: string;
-  /** high 越上限 / low 越下限 / deviation 偏差 |值-基准| / roc 变化率 |Δx|每秒 */
-  kind: 'high' | 'low' | 'deviation' | 'roc';
-  threshold: number;
-  /** deviation 模式的基准值（设定点） */
-  reference?: number;
-  hysteresis: number;
-  /** B4 风暴抑制：同规则两次触发最小间隔（秒），0/缺省 = 不抑制 */
-  minIntervalSec?: number;
-  enabled: boolean;
-  message?: string;
-}
 
 export interface AlarmsResponse {
   rules: AlarmRule[];
@@ -140,32 +198,17 @@ export interface AlarmsResponse {
   history: AlarmEvent[];
 }
 
-export async function fetchAlarms(): Promise<AlarmsResponse> {
-  const res = await apiFetch('/api/alarms');
-  return (await res.json()) as AlarmsResponse;
-}
+export const fetchAlarms = (): Promise<AlarmsResponse> =>
+  apiJson<AlarmsResponse>('/api/alarms', undefined, '加载告警失败');
 
-export async function createAlarm(rule: Omit<AlarmRule, 'id'>): Promise<AlarmRule> {
-  const res = await apiFetch('/api/alarms', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(rule),
-  });
-  return (await res.json()) as AlarmRule;
-}
+export const createAlarm = (rule: Omit<AlarmRule, 'id'>): Promise<AlarmRule> =>
+  apiJson<AlarmRule>('/api/alarms', jsonPost(rule), '创建告警规则失败');
 
-export async function updateAlarm(id: string, patch: Partial<AlarmRule>): Promise<AlarmRule> {
-  const res = await apiFetch(`/api/alarms/${id}`, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(patch),
-  });
-  return (await res.json()) as AlarmRule;
-}
+export const updateAlarm = (id: string, patch: Partial<AlarmRule>): Promise<AlarmRule> =>
+  apiJson<AlarmRule>(`/api/alarms/${enc(id)}`, jsonPut(patch), '更新告警规则失败');
 
-export async function deleteAlarm(id: string): Promise<void> {
-  await apiFetch(`/api/alarms/${id}`, { method: 'DELETE' });
-}
+export const deleteAlarm = (id: string): Promise<void> =>
+  apiVoid(`/api/alarms/${enc(id)}`, { method: 'DELETE' }, '删除告警规则失败');
 
 // ===== 配置 CRUD（PRD FR-M2-01）=====
 
@@ -183,10 +226,8 @@ export interface GatewayTag {
   description?: string;
 }
 
-export async function fetchGatewayTags(): Promise<GatewayTag[]> {
-  const res = await apiFetch('/api/tags');
-  return (await res.json()) as GatewayTag[];
-}
+export const fetchGatewayTags = (): Promise<GatewayTag[]> =>
+  apiJson<GatewayTag[]>('/api/tags', undefined, '加载位号失败');
 
 /** #22 / FR-M9-04 设备影子：reported = 真实上报值，desired = 写管道期望值 */
 export interface TagShadow {
@@ -199,19 +240,19 @@ export interface TagShadow {
   state: 'reported' | 'pending';
 }
 
-export const fetchShadow = async (): Promise<{ shadows: TagShadow[]; pending: number }> =>
-  (await apiFetch('/api/shadow')).json() as Promise<{ shadows: TagShadow[]; pending: number }>;
+export const fetchShadow = (): Promise<{ shadows: TagShadow[]; pending: number }> =>
+  apiJson<{ shadows: TagShadow[]; pending: number }>('/api/shadow', undefined, '加载设备影子失败');
 
 export async function writeTagValue(
   tagId: string,
   value: number | string | boolean,
 ): Promise<{ ok: boolean; error?: string }> {
-  const res = await apiFetch(`/api/tags/${encodeURIComponent(tagId)}/write`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ value }),
-  });
-  return (await res.json()) as { ok: boolean; error?: string };
+  const res = await apiFetch(`/api/tags/${enc(tagId)}/write`, jsonPost({ value }));
+  const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+  if (!res.ok) {
+    return { ok: false, error: body.error ?? (res.status === 403 ? '权限不足 (HTTP 403)' : `写入失败 (HTTP ${res.status})`) };
+  }
+  return { ok: Boolean(body.ok), error: body.error };
 }
 
 // ===== 通道 / 位号 配置 CRUD（PRD FR-M2-01）=====
@@ -227,14 +268,6 @@ export interface GatewayChannel {
   params: Record<string, string | number | boolean>;
 }
 
-export type ChannelDriver = 'auto' | 'go' | 'node';
-
-export interface ChannelDriverState {
-  channelId: string;
-  protocol: string;
-  driver: ChannelDriver;
-}
-
 export interface GatewayConfigFull {
   channels: GatewayChannel[];
   tags: GatewayTag[];
@@ -242,58 +275,22 @@ export interface GatewayConfigFull {
   notifications: { enabled: boolean; webhookUrl: string };
 }
 
-export async function fetchConfig(): Promise<GatewayConfigFull> {
-  const res = await apiFetch('/api/config');
-  return (await res.json()) as GatewayConfigFull;
-}
+export const fetchConfig = (): Promise<GatewayConfigFull> =>
+  apiJson<GatewayConfigFull>('/api/config', undefined, '加载配置失败');
 
-export async function createChannel(channel: Omit<GatewayChannel, 'id'>): Promise<GatewayChannel> {
-  const res = await apiFetch('/api/channels', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(channel),
-  });
-  if (!res.ok) throw new Error(((await res.json()) as { error?: string }).error ?? 'create channel failed');
-  return (await res.json()) as GatewayChannel;
-}
+export const createChannel = (channel: Omit<GatewayChannel, 'id'>): Promise<GatewayChannel> =>
+  apiJson<GatewayChannel>('/api/channels', jsonPost(channel), '创建通道失败');
 
-export async function updateChannel(id: string, patch: Partial<GatewayChannel>): Promise<GatewayChannel> {
-  const res = await apiFetch(`/api/channels/${id}`, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(patch),
-  });
-  if (!res.ok) throw new Error('update channel failed');
-  return (await res.json()) as GatewayChannel;
-}
+export const updateChannel = (id: string, patch: Partial<GatewayChannel>): Promise<GatewayChannel> =>
+  apiJson<GatewayChannel>(`/api/channels/${enc(id)}`, jsonPut(patch), '更新通道失败');
 
-/** 读取设备级灰度驱动覆盖（Go 网关；Node 网关不支持时由页面降级为未接入）。 */
-export async function getChannelDriver(id: string): Promise<ChannelDriverState> {
-  const res = await apiFetch(`/api/channels/${encodeURIComponent(id)}/driver`);
-  if (!res.ok) throw new Error('get channel driver failed');
-  return (await res.json()) as ChannelDriverState;
-}
+export const deleteChannel = (id: string): Promise<void> =>
+  apiVoid(`/api/channels/${enc(id)}`, { method: 'DELETE' }, '删除通道失败');
 
-/** 管理员切换设备级驱动，并由网关持久化后触发 Engine Reload。 */
-export async function updateChannelDriver(id: string, driver: ChannelDriver): Promise<ChannelDriverState> {
-  const res = await apiFetch(`/api/channels/${encodeURIComponent(id)}/driver`, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ driver }),
-  });
-  const body = (await res.json().catch(() => ({}))) as Partial<ChannelDriverState> & { error?: string };
-  if (!res.ok) throw new Error(body.error ?? 'update channel driver failed');
-  return body as ChannelDriverState;
-}
-
-export async function deleteChannel(id: string): Promise<void> {
-  await apiFetch(`/api/channels/${id}`, { method: 'DELETE' });
-}
-
-/** 通道配置导出（FR-M2-05）：JSON 下载（含点位表），返回文件名 */
+/** 通道配置导出（FR-M2-05）：JSON 下载（含点位表） */
 export async function exportChannelConfig(id: string, fallbackName: string): Promise<void> {
-  const res = await apiFetch(`/api/channels/${id}/export`);
-  if (!res.ok) throw new Error('export channel failed');
+  const res = await apiFetch(`/api/channels/${enc(id)}/export`);
+  if (!res.ok) throw await parseError(res, '导出通道配置失败');
   const blob = await res.blob();
   const m = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '');
   const a = document.createElement('a');
@@ -304,45 +301,445 @@ export async function exportChannelConfig(id: string, fallbackName: string): Pro
 }
 
 /** 通道配置导入（FR-M2-05）：服务端做协议参数 schema 校验 + 点位地址语法校验 */
-export async function importChannelConfig(
+export const importChannelConfig = (
   bundle: unknown,
-): Promise<{ channel: GatewayChannel; importedTags: number }> {
-  const res = await apiFetch('/api/channels/import', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(bundle),
-  });
-  if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string; details?: string[] };
-    throw new Error([body.error, ...(body.details ?? []).slice(0, 5)].filter(Boolean).join('\n'));
+): Promise<{ channel: GatewayChannel; importedTags: number }> =>
+  apiJson<{ channel: GatewayChannel; importedTags: number }>('/api/channels/import', jsonPost(bundle), '导入通道失败');
+
+// ===== 南向关系数据库（SQL / RDB）表发现与游标管理 =====
+
+export interface RDBIntrospectTable {
+  name: string;
+  type: string;
+}
+
+export interface RDBIntrospectColumn {
+  name: string;
+  sqlType: string;
+  suggestedDataType: string;
+  suggestedAddress: string;
+}
+
+export interface RDBIntrospectResult {
+  engine: string;
+  tables?: RDBIntrospectTable[];
+  table?: string;
+  columns?: RDBIntrospectColumn[];
+  preview?: Array<Record<string, unknown>>;
+}
+
+export interface RDBIntrospectRequest {
+  table?: string;
+  host?: string;
+  port?: number;
+  params?: Record<string, string | number | boolean>;
+}
+
+export async function introspectChannelRDB(
+  channelId: string,
+  req: RDBIntrospectRequest = {},
+): Promise<RDBIntrospectResult> {
+  const body = await apiJson<{ ok: boolean; result?: RDBIntrospectResult; error?: string }>(
+    `/api/channels/${enc(channelId)}/rdb/introspect`,
+    jsonPost(req),
+    '发现关系库表结构失败',
+  );
+  if (!body.ok || !body.result) {
+    throw new ApiError(body.error ?? '发现关系库表结构失败', 503);
   }
-  return (await res.json()) as { channel: GatewayChannel; importedTags: number };
+  return body.result;
 }
 
-export async function createTag(tag: Omit<GatewayTag, 'id'>): Promise<GatewayTag> {
-  const res = await apiFetch('/api/tags', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(tag),
-  });
-  if (!res.ok) throw new Error(((await res.json()) as { error?: string }).error ?? 'create tag failed');
-  return (await res.json()) as GatewayTag;
+export async function fetchChannelRDBCursor(
+  channelId: string,
+): Promise<{ ok: boolean; cursor: string; hasCursor: boolean }> {
+  return apiJson<{ ok: boolean; cursor: string; hasCursor: boolean }>(
+    `/api/channels/${enc(channelId)}/rdb/cursor`,
+    undefined,
+    '获取增量游标失败',
+  );
 }
 
-export async function updateTag(id: string, patch: Partial<GatewayTag>): Promise<GatewayTag> {
-  const res = await apiFetch(`/api/tags/${id}`, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(patch),
-  });
-  if (!res.ok) throw new Error('update tag failed');
-  return (await res.json()) as GatewayTag;
+export async function resetChannelRDBCursor(
+  channelId: string,
+  cursor = '',
+): Promise<{ ok: boolean; cursor: string }> {
+  return apiJson<{ ok: boolean; cursor: string }>(
+    `/api/channels/${enc(channelId)}/rdb/cursor/reset`,
+    jsonPost({ cursor }),
+    '重置增量游标失败',
+  );
 }
 
-export async function deleteTag(id: string): Promise<void> {
-  await apiFetch(`/api/tags/${id}`, { method: 'DELETE' });
+// ===== 南向 Web API（HTTP / REST API）响应试探 =====
+
+export interface HTTPProbeField {
+  path: string;
+  suggestedAddress: string;
+  suggestedDataType: string;
+  sampleValue: string;
 }
 
+export interface HTTPProbeResult {
+  url: string;
+  method: string;
+  statusCode: number;
+  durationMs: number;
+  contentType: string;
+  responseFormat: string;
+  rawPreview: string;
+  truncated?: boolean;
+  fields: HTTPProbeField[];
+}
+
+export interface HTTPProbeRequest {
+  endpoint?: string;
+  host?: string;
+  port?: number;
+  params?: Record<string, string | number | boolean>;
+}
+
+export async function probeChannelHTTP(
+  channelId: string,
+  req: HTTPProbeRequest = {},
+): Promise<HTTPProbeResult> {
+  const body = await apiJson<{ ok: boolean; result?: HTTPProbeResult; error?: string }>(
+    `/api/channels/${enc(channelId)}/http/probe`,
+    jsonPost(req),
+    '试探 Web API 响应失败',
+  );
+  if (!body.ok || !body.result) {
+    throw new ApiError(body.error ?? '试探 Web API 响应失败', 503);
+  }
+  return body.result;
+}
+
+export async function fetchChannelHTTPCursor(
+  channelId: string,
+): Promise<{ ok: boolean; cursor: string; hasCursor: boolean }> {
+  return apiJson<{ ok: boolean; cursor: string; hasCursor: boolean }>(
+    `/api/channels/${enc(channelId)}/http/cursor`,
+    undefined,
+    '获取 HTTP 增量游标失败',
+  );
+}
+
+export async function resetChannelHTTPCursor(
+  channelId: string,
+  cursor = '',
+): Promise<{ ok: boolean; cursor: string }> {
+  return apiJson<{ ok: boolean; cursor: string }>(
+    `/api/channels/${enc(channelId)}/http/cursor/reset`,
+    jsonPost({ cursor }),
+    '重置 HTTP 增量游标失败',
+  );
+}
+
+// ===== OPC UA 端点发现、节点树浏览与客户端证书 =====
+
+export interface OPCUAEndpointInfo {
+  endpointUrl: string;
+  securityMode: string;
+  securityPolicy: string;
+  securityLevel: number;
+  userTokenTypes?: string[];
+  serverName?: string;
+  serverProductUri?: string;
+}
+
+export interface OPCUABrowsedNode {
+  nodeId: string;
+  browseName: string;
+  displayName: string;
+  nodeClass: string;
+  hasChildren: boolean;
+  dataTypeName?: string;
+  suggestedDataType?: string;
+  writable: boolean;
+  description?: string;
+  sampleValue?: unknown;
+  statusCode?: string;
+}
+
+export interface OPCUABrowseResult {
+  parentNodeId: string;
+  totalReturned: number;
+  truncated: boolean;
+  nodes: OPCUABrowsedNode[];
+}
+
+export interface OPCUABrowseRequest {
+  nodeId?: string;
+  maxNodes?: number;
+  includeValues?: boolean;
+  filter?: string;
+  host?: string;
+  port?: number;
+  params?: Record<string, string | number | boolean>;
+}
+
+export interface OPCUACertInfo {
+  subject: string;
+  applicationUri: string;
+  thumbprint: string;
+  notAfter: string;
+  autoGenerated: boolean;
+}
+
+export async function discoverChannelOPCUAEndpoints(
+  channelId: string,
+  req: { endpointUrl?: string; host?: string; port?: number; params?: Record<string, string | number | boolean> } = {},
+): Promise<OPCUAEndpointInfo[]> {
+  const body = await apiJson<{ ok: boolean; endpoints?: OPCUAEndpointInfo[]; error?: string }>(
+    `/api/channels/${enc(channelId)}/opcua/endpoints`,
+    jsonPost(req),
+    '发现 OPC UA 服务端端点失败',
+  );
+  if (!body.ok) {
+    throw new ApiError(body.error ?? '发现 OPC UA 服务端端点失败', 503);
+  }
+  return body.endpoints ?? [];
+}
+
+export async function browseChannelOPCUA(
+  channelId: string,
+  req: OPCUABrowseRequest = {},
+): Promise<OPCUABrowseResult> {
+  const body = await apiJson<
+    { ok: boolean; error?: string } & Partial<OPCUABrowseResult>
+  >(
+    `/api/channels/${enc(channelId)}/opcua/browse`,
+    jsonPost(req),
+    '浏览 OPC UA 节点树失败',
+  );
+  if (!body.ok) {
+    throw new ApiError(body.error ?? '浏览 OPC UA 节点树失败', 503);
+  }
+  return {
+    parentNodeId: body.parentNodeId ?? req.nodeId ?? 'i=85',
+    totalReturned: body.totalReturned ?? (body.nodes?.length ?? 0),
+    truncated: Boolean(body.truncated),
+    nodes: body.nodes ?? [],
+  };
+}
+
+export async function fetchOPCUAClientCertInfo(): Promise<OPCUACertInfo> {
+  const body = await apiJson<{ ok: boolean; error?: string } & Partial<OPCUACertInfo>>(
+    '/api/system/opcua-cert?format=info',
+    undefined,
+    '获取 OPC UA 客户端证书信息失败',
+  );
+  if (!body.ok || !body.thumbprint) {
+    throw new ApiError(body.error ?? '获取 OPC UA 客户端证书信息失败', 500);
+  }
+  return {
+    subject: body.subject ?? '',
+    applicationUri: body.applicationUri ?? '',
+    thumbprint: body.thumbprint,
+    notAfter: body.notAfter ?? '',
+    autoGenerated: Boolean(body.autoGenerated),
+  };
+}
+
+export async function downloadOPCUAClientCert(format: 'der' | 'pem' = 'der'): Promise<void> {
+  const url = format === 'pem' ? '/api/system/opcua-cert?format=pem' : '/api/system/opcua-cert';
+  const res = await apiFetch(url);
+  if (!res.ok) throw await parseError(res, '下载 OPC UA 客户端证书失败');
+  const blob = await res.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = format === 'pem' ? 'factorybridge-opcua-client.pem' : 'factorybridge-opcua-client.der';
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+export interface BatchCreateTagsRequest {
+  channelId?: string;
+  skipDuplicates?: boolean;
+  tags: Array<Omit<GatewayTag, 'id'>>;
+}
+
+export interface BatchCreateTagsResult {
+  ok: boolean;
+  created: GatewayTag[];
+  createdCount: number;
+  skipped: number;
+  skippedAddresses: string[];
+}
+
+export const createTagsBatch = (req: BatchCreateTagsRequest): Promise<BatchCreateTagsResult> =>
+  apiJson<BatchCreateTagsResult>('/api/tags/batch', jsonPost(req), '批量创建位号失败');
+
+export interface BatchUpdateTagsRequest {
+  tagIds: string[];
+  patch: {
+    dataType?: string;
+    unit?: string;
+    scale?: number;
+    offset?: number;
+    engMin?: number | null;
+    engMax?: number | null;
+    description?: string;
+  };
+}
+
+export interface BatchUpdateTagsResult {
+  ok: boolean;
+  updatedCount: number;
+  missingIds: string[];
+}
+
+export const updateTagsBatch = (req: BatchUpdateTagsRequest): Promise<BatchUpdateTagsResult> =>
+  apiJson<BatchUpdateTagsResult>('/api/tags/batch', jsonPut(req), '批量修改位号失败');
+
+export interface BatchDeleteTagsResult {
+  ok: boolean;
+  deletedCount: number;
+  missingIds: string[];
+}
+
+export const deleteTagsBatch = (tagIds: string[]): Promise<BatchDeleteTagsResult> =>
+  apiJson<BatchDeleteTagsResult>('/api/tags/batch-delete', jsonPost({ tagIds }), '批量删除位号失败');
+
+// ===== 设备点表模板库（Device Profile / Tag Template Library）=====
+
+export interface DeviceTemplateTag {
+  key: string;
+  address: string;
+  dataType: string;
+  unit?: string;
+  scale: number;
+  offset: number;
+  engMin?: number;
+  engMax?: number;
+  description?: string;
+}
+
+export interface DeviceTemplate {
+  id: string;
+  name: string;
+  vendor?: string;
+  model?: string;
+  category?: string;
+  protocol: string;
+  defaultPort: number;
+  pollIntervalMs: number;
+  defaultParams?: Record<string, string | number | boolean>;
+  tags: DeviceTemplateTag[];
+  description?: string;
+  builtIn: boolean;
+  updatedAt?: number;
+}
+
+export interface ApplyTemplateRequest {
+  mode: 'create_channel' | 'append_tags';
+  channelId?: string;
+  channelName?: string;
+  host?: string;
+  port?: number;
+  pollIntervalMs?: number;
+  enabled?: boolean;
+  params?: Record<string, string | number | boolean>;
+  tagPrefix?: string;
+  vars?: Record<string, string>;
+  addressOffset?: number;
+  skipDuplicates?: boolean;
+}
+
+export interface ApplyTemplateResponse {
+  ok: boolean;
+  mode: string;
+  channel?: GatewayChannel;
+  createdCount: number;
+  skipped: number;
+  skippedAddresses: string[];
+  tags: GatewayTag[];
+}
+
+export async function fetchTemplates(filter?: { protocol?: string; category?: string }): Promise<DeviceTemplate[]> {
+  const params = new URLSearchParams();
+  if (filter?.protocol) params.set('protocol', filter.protocol);
+  if (filter?.category) params.set('category', filter.category);
+  const qs = params.toString();
+  const body = await apiJson<{ ok: boolean; templates?: DeviceTemplate[]; error?: string }>(
+    `/api/templates${qs ? `?${qs}` : ''}`,
+    undefined,
+    '加载设备模板库失败',
+  );
+  if (!body.ok) {
+    throw new ApiError(body.error ?? '加载设备模板库失败', 500);
+  }
+  return body.templates ?? [];
+}
+
+export async function createTemplate(
+  payload: Omit<DeviceTemplate, 'id' | 'builtIn' | 'updatedAt'> | { format: string; template: Omit<DeviceTemplate, 'id' | 'builtIn' | 'updatedAt'> },
+): Promise<DeviceTemplate> {
+  const body = await apiJson<{ ok: boolean; template?: DeviceTemplate; error?: string }>(
+    '/api/templates',
+    jsonPost(payload),
+    '创建设备模板失败',
+  );
+  if (!body.ok || !body.template) {
+    throw new ApiError(body.error ?? '创建设备模板失败', 400);
+  }
+  return body.template;
+}
+
+export async function updateTemplate(
+  id: string,
+  payload: Omit<DeviceTemplate, 'id' | 'builtIn' | 'updatedAt'>,
+): Promise<DeviceTemplate> {
+  const body = await apiJson<{ ok: boolean; template?: DeviceTemplate; error?: string }>(
+    `/api/templates/${enc(id)}`,
+    jsonPut(payload),
+    '更新设备模板失败',
+  );
+  if (!body.ok || !body.template) {
+    throw new ApiError(body.error ?? '更新设备模板失败', 400);
+  }
+  return body.template;
+}
+
+export async function deleteTemplate(id: string): Promise<void> {
+  await apiVoid(`/api/templates/${enc(id)}`, { method: 'DELETE' }, '删除设备模板失败');
+}
+
+export async function saveChannelAsTemplate(
+  channelId: string,
+  meta: { name?: string; vendor?: string; model?: string; category?: string; description?: string },
+): Promise<DeviceTemplate> {
+  const body = await apiJson<{ ok: boolean; template?: DeviceTemplate; error?: string }>(
+    `/api/channels/${enc(channelId)}/save-template`,
+    jsonPost(meta),
+    '保存通道为设备模板失败',
+  );
+  if (!body.ok || !body.template) {
+    throw new ApiError(body.error ?? '保存通道为设备模板失败', 400);
+  }
+  return body.template;
+}
+
+export async function applyTemplate(templateId: string, req: ApplyTemplateRequest): Promise<ApplyTemplateResponse> {
+  const body = await apiJson<ApplyTemplateResponse & { error?: string }>(
+    `/api/templates/${enc(templateId)}/apply`,
+    jsonPost(req),
+    '套用设备模板失败',
+  );
+  if (!body.ok) {
+    throw new ApiError(body.error ?? '套用设备模板失败', 400);
+  }
+  return body;
+}
+
+export const createTag = (tag: Omit<GatewayTag, 'id'>): Promise<GatewayTag> =>
+  apiJson<GatewayTag>('/api/tags', jsonPost(tag), '创建位号失败');
+
+export const updateTag = (id: string, patch: Partial<GatewayTag>): Promise<GatewayTag> =>
+  apiJson<GatewayTag>(`/api/tags/${enc(id)}`, jsonPut(patch), '更新位号失败');
+
+export const deleteTag = (id: string): Promise<void> =>
+  apiVoid(`/api/tags/${enc(id)}`, { method: 'DELETE' }, '删除位号失败');
 
 // ===== 认证（PRD FR-M10-02）=====
 
@@ -352,8 +749,8 @@ export async function login(username: string, password: string): Promise<{ token
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ username, password }),
   });
-  const body = (await res.json()) as { token?: string; user?: ConsoleUser; mustChangePassword?: boolean; error?: string };
-  if (!res.ok || !body.token || !body.user) throw new Error(body.error ?? '登录失败');
+  const body = (await res.json().catch(() => ({}))) as { token?: string; user?: ConsoleUser; mustChangePassword?: boolean; error?: string };
+  if (!res.ok || !body.token || !body.user) throw new ApiError(body.error ?? '登录失败', res.status);
   setToken(body.token);
   return { token: body.token, user: body.user, mustChangePassword: body.mustChangePassword };
 }
@@ -376,48 +773,80 @@ export async function logout(): Promise<void> {
   }
 }
 
-// ===== 用户管理（admin）=====
+// ===== 用户与会话管理（admin）=====
 
 export interface ManagedUser {
   id: string;
   username: string;
   role: ConsoleRole;
   createdAt?: number;
+  updatedAt?: number;
   mustChangePassword?: boolean;
   disabled?: boolean;
 }
 
-export async function fetchUsers(): Promise<ManagedUser[]> {
-  return (await (await apiFetch('/api/users')).json()) as ManagedUser[];
+export interface ActiveSession {
+  id: string;
+  userId: string;
+  username: string;
+  createdAt: number;
+  expiresAt: number;
+  lastSeenAt: number;
+  clientIp: string;
+  userAgent: string;
+  current: boolean;
 }
 
-export async function createUser(username: string, password: string, role: ConsoleRole): Promise<ManagedUser> {
-  const res = await apiFetch('/api/users', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ username, password, role }),
-  });
-  // 响应体只能读一次：先读出再按状态码分支（原实现失败分支读后成功分支再读会抛错）
-  const body = (await res.json().catch(() => ({}))) as ManagedUser & { error?: string };
-  if (!res.ok) throw new Error(body.error ?? '创建失败');
-  return body;
-}
+export const fetchUsers = (): Promise<ManagedUser[]> =>
+  apiJson<ManagedUser[]>('/api/users', undefined, '加载用户列表失败');
+
+export const createUser = (username: string, password: string, role: ConsoleRole): Promise<ManagedUser> =>
+  apiJson<ManagedUser>('/api/users', jsonPost({ username, password, role }), '创建用户失败');
 
 export async function updateUser(id: string, patch: { password?: string; role?: ConsoleRole; disabled?: boolean }): Promise<Response> {
-  return apiFetch(`/api/users/${id}`, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(patch),
-  });
+  return apiFetch(`/api/users/${enc(id)}`, jsonPut(patch));
 }
 
 export async function unlockUser(id: string): Promise<Response> {
-  return apiFetch(`/api/users/${id}/unlock`, { method: 'POST' });
+  return apiFetch(`/api/users/${enc(id)}/unlock`, { method: 'POST' });
 }
 
 export async function deleteUser(id: string): Promise<Response> {
-  return apiFetch(`/api/users/${id}`, { method: 'DELETE' });
+  return apiFetch(`/api/users/${enc(id)}`, { method: 'DELETE' });
 }
+
+export const fetchSessions = (): Promise<ActiveSession[]> =>
+  apiJson<ActiveSession[]>('/api/auth/sessions', undefined, '加载活跃会话失败');
+
+export const revokeSession = (sessionId: string): Promise<void> =>
+  apiVoid(`/api/auth/sessions/${enc(sessionId)}`, { method: 'DELETE' }, '踢出在线会话失败');
+
+// ===== 配置版本历史与回滚 =====
+
+export interface ConfigVersion {
+  version: number;
+  savedAt: string;
+  actor: string;
+  sha256: string;
+}
+
+export async function fetchConfigVersions(limit = 50): Promise<ConfigVersion[]> {
+  const body = await apiJson<{ ok?: boolean; versions?: ConfigVersion[] }>(
+    `/api/config/versions?limit=${enc(limit)}`,
+    undefined,
+    '加载配置版本历史失败',
+  );
+  return body.versions ?? [];
+}
+
+export const rollbackConfigVersion = (
+  version: number,
+): Promise<{ ok: boolean; version: number; counts?: { channels: number; tags: number } }> =>
+  apiJson<{ ok: boolean; version: number; counts?: { channels: number; tags: number } }>(
+    `/api/config/versions/${enc(version)}/rollback`,
+    { method: 'POST' },
+    '配置回滚失败',
+  );
 
 // ===== 审计日志（admin）=====
 
@@ -430,15 +859,15 @@ export interface AuditEntry {
 }
 
 export async function fetchAudit(): Promise<AuditEntry[]> {
-  const res = await apiFetch('/api/audit');
-  const body = (await res.json()) as { events: AuditEntry[] };
+  const body = await apiJson<{ events?: AuditEntry[] }>('/api/audit', undefined, '加载审计日志失败');
   return body.events ?? [];
 }
 
-// ===== 告警历史（TDengine 持久化）=====
+// ===== 告警历史（SQLite / TDengine 持久化）=====
 
 export interface AlarmHistoryEvent {
   ts: number;
+  id?: string;
   eventId: string;
   ruleId: string;
   tagId: string;
@@ -449,6 +878,7 @@ export interface AlarmHistoryEvent {
   threshold: number;
   value: number;
   message?: string;
+  ack?: { user: string; ts: number; note?: string };
 }
 
 export interface AlarmHistoryResponse {
@@ -470,8 +900,7 @@ export async function fetchAlarmHistory(
   if (filters.end) params.set('end', String(filters.end));
   params.set('limit', String(filters.limit ?? 50));
   params.set('offset', String(filters.offset ?? 0));
-  const res = await apiFetch(`/api/alarms/history?${params.toString()}`);
-  return (await res.json()) as AlarmHistoryResponse;
+  return apiJson<AlarmHistoryResponse>(`/api/alarms/history?${params.toString()}`, undefined, '查询告警历史失败');
 }
 
 // ===== 通道连接测试（FR-M2-04 真实握手）=====
@@ -485,43 +914,32 @@ export interface TestStep {
 export interface ChannelTestResult {
   ok: boolean;
   rttMs: number;
+  latencyMs?: number;
   steps: TestStep[];
   error?: string;
+  detail?: string;
 }
 
-export async function testChannelConnection(id: string): Promise<ChannelTestResult> {
-  const res = await apiFetch(`/api/channels/${id}/test`, { method: 'POST' });
-  return (await res.json()) as ChannelTestResult;
-}
+export const testChannelConnection = (id: string): Promise<ChannelTestResult> =>
+  apiJson<ChannelTestResult>(`/api/channels/${enc(id)}/test`, { method: 'POST' }, '连接测试失败');
 
 // ===== 通知渠道（钉钉/企微/邮件/Webhook）=====
 
 /** 读取通知配置。密钥字段恒为空，以 <key>Set 表示是否已配置。失败时抛错，调用方不得用默认值覆盖保存。 */
-export async function fetchNotifications(): Promise<NotificationConfig> {
-  const res = await apiFetch('/api/notifications');
-  if (!res.ok) throw new Error(`load notifications failed: ${res.status}`);
-  return (await res.json()) as NotificationConfig;
-}
+export const fetchNotifications = (): Promise<NotificationConfig> =>
+  apiJson<NotificationConfig>('/api/notifications', undefined, '加载通知配置失败');
 
-export async function saveNotifications(cfg: NotificationConfig): Promise<NotificationConfig> {
-  const res = await apiFetch('/api/notifications/v2', {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(cfg),
-  });
-  return (await res.json()) as NotificationConfig;
-}
+export const saveNotifications = (cfg: NotificationConfig): Promise<NotificationConfig> =>
+  apiJson<NotificationConfig>('/api/notifications/v2', jsonPut(cfg), '保存通知配置失败');
 
 export async function testNotificationChannel(channel: string): Promise<{ ok: boolean; error?: string }> {
-  const res = await apiFetch('/api/notifications/test', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ channel }),
-  });
-  return (await res.json()) as { ok: boolean; error?: string };
+  const res = await apiFetch('/api/notifications/test', jsonPost({ channel }));
+  const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+  if (!res.ok) return { ok: false, error: body.error ?? `测试失败 (HTTP ${res.status})` };
+  return { ok: Boolean(body.ok), error: body.error };
 }
 
-// ===== 存储任务 / 配方 / 脚本 / 调度 / 确认（Phase 1 收尾）=====
+// ===== 存储任务 / 配方 / 脚本 / 调度 / 确认 =====
 
 export interface StorageTrigger {
   mode: 'cycle' | 'deadband' | 'edge' | 'expression';
@@ -538,33 +956,15 @@ export interface StorageTask {
   name: string;
   enabled: boolean;
   tableName: string;
+  /** 目标数据源 ID 列表（留空自动路由至默认数据源；支持多选双写） */
+  targetSinkIds?: string[];
+  targetSinkId?: string;
+  batchTagId?: string;
   trigger: StorageTrigger;
   mappings: Array<{ column: string; tagId: string }>;
 }
 
 export interface RecipeItem { tagId: string; value: number | string | boolean }
-export interface Recipe {
-  id: string;
-  name: string;
-  description: string;
-  items: RecipeItem[];
-  updatedAt: number;
-  /** FR-M6-03 版本号 */
-  version?: number;
-}
-
-/** FR-M6-04 配方下发记录 */
-export interface RecipeDownloadRecord {
-  id: string;
-  recipeId: string;
-  recipeName: string;
-  version: number;
-  at: number;
-  by: string;
-  ok: boolean;
-  okCount: number;
-  totalCount: number;
-}
 
 export interface ScriptTrigger {
   type: 'interval' | 'tagChange' | 'manual';
@@ -622,20 +1022,8 @@ export interface SchedulerStats {
   channels: SchedulerChannel[];
 }
 
-const jsonPut = (body: unknown): RequestInit => ({
-  method: 'PUT',
-  headers: { 'content-type': 'application/json' },
-  body: JSON.stringify(body),
-});
-
-const jsonPost = (body: unknown): RequestInit => ({
-  method: 'POST',
-  headers: { 'content-type': 'application/json' },
-  body: JSON.stringify(body),
-});
-
-export const fetchStorageTasks = async (): Promise<StorageTask[]> =>
-  (await apiFetch('/api/storage-tasks')).json() as Promise<StorageTask[]>;
+export const fetchStorageTasks = (): Promise<StorageTask[]> =>
+  apiJson<StorageTask[]>('/api/storage-tasks', undefined, '加载存储任务失败');
 
 /** FR-M4-06 任务运行状态（/api/storage-tasks/stats，按任务 id 索引） */
 export interface StorageTaskRuntime {
@@ -646,56 +1034,47 @@ export interface StorageTaskRuntime {
   ratePerMin: number;
 }
 
-export const fetchStorageTaskStats = async (): Promise<Record<string, StorageTaskRuntime>> =>
-  (await apiFetch('/api/storage-tasks/stats')).json() as Promise<Record<string, StorageTaskRuntime>>;
+export const fetchStorageTaskStats = (): Promise<Record<string, StorageTaskRuntime>> =>
+  apiJson<Record<string, StorageTaskRuntime>>('/api/storage-tasks/stats', undefined, '加载存储统计失败');
 
-export const createStorageTask = async (task: Omit<StorageTask, 'id'>): Promise<StorageTask> => {
-  const res = await apiFetch('/api/storage-tasks', jsonPost(task));
-  if (!res.ok) throw new Error(((await res.json()) as { error?: string }).error ?? '创建失败');
-  return (await res.json()) as StorageTask;
-};
+export const createStorageTask = (task: Omit<StorageTask, 'id'>): Promise<StorageTask> =>
+  apiJson<StorageTask>('/api/storage-tasks', jsonPost(task), '创建存储任务失败');
 
-export const updateStorageTask = async (id: string, patch: Partial<StorageTask>): Promise<StorageTask> => {
-  return (await (await apiFetch(`/api/storage-tasks/${id}`, jsonPut(patch))).json()) as StorageTask;
-};
+export const updateStorageTask = (id: string, patch: Partial<StorageTask>): Promise<StorageTask> =>
+  apiJson<StorageTask>(`/api/storage-tasks/${enc(id)}`, jsonPut(patch), '更新存储任务失败');
 
-export const deleteStorageTask = async (id: string): Promise<void> => {
-  await apiFetch(`/api/storage-tasks/${id}`, { method: 'DELETE' });
-};
+export const deleteStorageTask = (id: string): Promise<void> =>
+  apiVoid(`/api/storage-tasks/${enc(id)}`, { method: 'DELETE' }, '删除存储任务失败');
 
-export const fetchRecipes = async (): Promise<Recipe[]> =>
-  (await apiFetch('/api/recipes')).json() as Promise<Recipe[]>;
+export const fetchRecipes = (): Promise<Recipe[]> =>
+  apiJson<Recipe[]>('/api/recipes', undefined, '加载配方列表失败');
 
-export const createRecipe = async (recipe: Omit<Recipe, 'id' | 'updatedAt'>): Promise<Recipe> => {
-  return (await (await apiFetch('/api/recipes', jsonPost(recipe))).json()) as Recipe;
-};
+export const createRecipe = (recipe: Omit<Recipe, 'id' | 'updatedAt'>): Promise<Recipe> =>
+  apiJson<Recipe>('/api/recipes', jsonPost(recipe), '创建配方失败');
 
-export const updateRecipe = async (id: string, patch: Partial<Recipe>): Promise<Recipe> => {
-  return (await (await apiFetch(`/api/recipes/${id}`, jsonPut(patch))).json()) as Recipe;
-};
+export const updateRecipe = (id: string, patch: Partial<Recipe>): Promise<Recipe> =>
+  apiJson<Recipe>(`/api/recipes/${enc(id)}`, jsonPut(patch), '保存配方失败');
 
-export const deleteRecipe = async (id: string): Promise<void> => {
-  await apiFetch(`/api/recipes/${id}`, { method: 'DELETE' });
-};
+export const deleteRecipe = (id: string): Promise<void> =>
+  apiVoid(`/api/recipes/${enc(id)}`, { method: 'DELETE' }, '删除配方失败');
 
 export interface DownloadResultItem { tagId: string; name?: string; value: unknown; ok: boolean; error?: string }
 
-export const downloadRecipe = async (id: string): Promise<{ ok: boolean; results: DownloadResultItem[] }> => {
-  return (await (await apiFetch(`/api/recipes/${id}/download`, { method: 'POST' })).json()) as { ok: boolean; results: DownloadResultItem[] };
-};
+export const downloadRecipe = (id: string): Promise<{ ok: boolean; results: DownloadResultItem[] }> =>
+  apiJson<{ ok: boolean; results: DownloadResultItem[] }>(`/api/recipes/${enc(id)}/download`, { method: 'POST' }, '下发配方失败');
 
 /** FR-M6-04 下发记录（新→旧） */
-export const fetchRecipeDownloads = async (): Promise<RecipeDownloadRecord[]> =>
-  (await apiFetch('/api/recipes/downloads')).json() as Promise<RecipeDownloadRecord[]>;
+export const fetchRecipeDownloads = (): Promise<RecipeDownloadRecord[]> =>
+  apiJson<RecipeDownloadRecord[]>('/api/recipes/downloads', undefined, '加载下发记录失败');
 
 /** FR-M6-04 复制配方 */
-export const duplicateRecipe = async (id: string): Promise<Recipe> =>
-  (await (await apiFetch(`/api/recipes/${id}/duplicate`, { method: 'POST' })).json()) as Recipe;
+export const duplicateRecipe = (id: string): Promise<Recipe> =>
+  apiJson<Recipe>(`/api/recipes/${enc(id)}/duplicate`, { method: 'POST' }, '复制配方失败');
 
 /** FR-M6-04 配方导出：JSON 文件下载（含 content-disposition 文件名） */
 export async function exportRecipe(id: string, fallbackName: string): Promise<void> {
-  const res = await apiFetch(`/api/recipes/${id}/export`);
-  if (!res.ok) throw new Error('export recipe failed');
+  const res = await apiFetch(`/api/recipes/${enc(id)}/export`);
+  if (!res.ok) throw await parseError(res, '导出配方失败');
   const blob = await res.blob();
   const m = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '');
   const a = document.createElement('a');
@@ -706,53 +1085,40 @@ export async function exportRecipe(id: string, fallbackName: string): Promise<vo
 }
 
 /** FR-M6-04 配方导入：重名 409、位号匹配失败返回中文明细 */
-export async function importRecipe(bundle: unknown): Promise<Recipe> {
-  const res = await apiFetch('/api/recipes/import', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(bundle),
-  });
-  if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string; details?: string[] };
-    throw new Error([body.error, ...(body.details ?? []).slice(0, 5)].filter(Boolean).join('\n'));
-  }
-  return (await res.json()) as Recipe;
-}
+export const importRecipe = (bundle: unknown): Promise<Recipe> =>
+  apiJson<Recipe>('/api/recipes/import', jsonPost(bundle), '导入配方失败');
 
-export const fetchScripts = async (): Promise<GatewayScript[]> =>
-  (await apiFetch('/api/scripts')).json() as Promise<GatewayScript[]>;
+export const fetchScripts = (): Promise<GatewayScript[]> =>
+  apiJson<GatewayScript[]>('/api/scripts', undefined, '加载脚本失败');
 
-export const createScript = async (script: Omit<GatewayScript, 'id' | 'output'>): Promise<GatewayScript> => {
-  return (await (await apiFetch('/api/scripts', jsonPost(script))).json()) as GatewayScript;
-};
+export const createScript = (script: Omit<GatewayScript, 'id' | 'output'>): Promise<GatewayScript> =>
+  apiJson<GatewayScript>('/api/scripts', jsonPost(script), '创建脚本失败');
 
-export const updateScript = async (id: string, patch: Partial<GatewayScript>): Promise<GatewayScript> => {
-  return (await (await apiFetch(`/api/scripts/${id}`, jsonPut(patch))).json()) as GatewayScript;
-};
+export const updateScript = (id: string, patch: Partial<GatewayScript>): Promise<GatewayScript> =>
+  apiJson<GatewayScript>(`/api/scripts/${enc(id)}`, jsonPut(patch), '保存脚本失败');
 
-export const deleteScript = async (id: string): Promise<void> => {
-  await apiFetch(`/api/scripts/${id}`, { method: 'DELETE' });
-};
+export const deleteScript = (id: string): Promise<void> =>
+  apiVoid(`/api/scripts/${enc(id)}`, { method: 'DELETE' }, '删除脚本失败');
 
-export const runScript = async (id: string): Promise<{ ok: boolean; outputs: string[]; error?: string }> => {
-  return (await (await apiFetch(`/api/scripts/${id}/run`, { method: 'POST' })).json()) as { ok: boolean; outputs: string[]; error?: string };
-};
+export const runScript = (id: string): Promise<{ ok: boolean; outputs: string[]; error?: string }> =>
+  apiJson<{ ok: boolean; outputs: string[]; error?: string }>(`/api/scripts/${enc(id)}/run`, { method: 'POST' }, '执行脚本失败');
 
-export const fetchScheduler = async (): Promise<SchedulerStats> =>
-  (await apiFetch('/api/scheduler')).json() as Promise<SchedulerStats>;
+export const fetchScheduler = (): Promise<SchedulerStats> =>
+  apiJson<SchedulerStats>('/api/scheduler', undefined, '加载调度状态失败');
 
 /** FR-M3-03 动态重均衡：相位错开重启全部启用通道的采集驱动 */
-export const rebalanceScheduler = async (): Promise<{ ok: boolean; reloaded: number }> =>
-  (await apiFetch('/api/scheduler/rebalance', { method: 'POST' })).json() as Promise<{ ok: boolean; reloaded: number }>;
+export const rebalanceScheduler = (): Promise<{ ok: boolean; reloaded: number }> =>
+  apiJson<{ ok: boolean; reloaded: number }>('/api/scheduler/rebalance', { method: 'POST' }, '重均衡失败');
 
-export const ackAlarm = async (eventId: string, note?: string): Promise<AlarmEvent> => {
-  return (await (await apiFetch(`/api/alarms/events/${eventId}/ack`, jsonPost({ note }))).json()) as AlarmEvent;
-};
+export const ackAlarm = (eventId: string, note?: string): Promise<AlarmEvent> =>
+  apiJson<AlarmEvent>(`/api/alarms/events/${enc(eventId)}/ack`, jsonPost({ note }), '确认告警失败');
 
-export const changePassword = async (oldPassword: string, newPassword: string): Promise<{ ok: boolean; error?: string }> => {
-  return (await (await apiFetch('/api/auth/change-password', jsonPost({ oldPassword, newPassword }))).json()) as { ok: boolean; error?: string };
-};
-
+export async function changePassword(oldPassword: string, newPassword: string): Promise<{ ok: boolean; error?: string }> {
+  const res = await apiFetch('/api/auth/change-password', jsonPost({ oldPassword, newPassword }));
+  const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+  if (!res.ok) return { ok: false, error: body.error ?? `修改密码失败 (HTTP ${res.status})` };
+  return { ok: Boolean(body.ok), error: body.error };
+}
 
 // ===== 报文诊断（FR-M2-20）=====
 
@@ -764,13 +1130,11 @@ export interface CapturedFrame {
   note?: string;
 }
 
-export async function clearChannelFrames(channelId: string): Promise<void> {
-  await apiFetch(`/api/channels/${channelId}/frames?clear=1&limit=1`);
-}
+export const clearChannelFrames = (channelId: string): Promise<void> =>
+  apiVoid(`/api/channels/${enc(channelId)}/frames`, { method: 'DELETE' }, '清空报文失败');
 
-export async function fetchChannelFrames(channelId: string): Promise<{ ok: boolean; frames: CapturedFrame[] }> {
-  return (await apiFetch(`/api/channels/${channelId}/frames?limit=200`)).json() as Promise<{ ok: boolean; frames: CapturedFrame[] }>;
-}
+export const fetchChannelFrames = (channelId: string): Promise<{ ok: boolean; frames: CapturedFrame[] }> =>
+  apiJson<{ ok: boolean; frames: CapturedFrame[] }>(`/api/channels/${enc(channelId)}/frames?limit=200`, undefined, '加载报文失败');
 
 // ===== 北向 MQTT/Sparkplug B（决策 D7）=====
 
@@ -784,6 +1148,7 @@ export interface NorthboundConfig {
   groupId: string;
   edgeNodeId: string;
   dataFlushMs: number;
+  legacyCmdTopic?: boolean;
 }
 
 export interface NorthboundStatus {
@@ -801,28 +1166,37 @@ export interface NorthboundStatus {
 export interface SystemInfo {
   name: string;
   version: string;
-  startedAt: number;
+  startedAt: number | string;
   uptimeSec: number;
-  node: string;
+  goVersion?: string;
+  node?: string;
   platform: string;
-  port: number;
-  storage: { url: string; db: string; state: string; queued?: number; written?: number; dropped?: number };
-  counts: { channels: number; tags: number; alarms: number; storageTasks: number; recipes: number; scripts: number };
+  port?: number;
+  storage: { url: string; db: string; state: string; queued?: number; written?: number; dropped?: number; sinksTotal?: number; sinksOnline?: number };
+  counts: { channels: number; tags: number; alarms: number; storageTasks: number; recipes: number; scripts: number; databases?: number };
 }
 
-export const fetchSystemInfo = async (): Promise<SystemInfo> =>
-  (await apiFetch('/api/system/info')).json() as Promise<SystemInfo>;
+export const fetchSystemInfo = (): Promise<SystemInfo> =>
+  apiJson<SystemInfo>('/api/system/info', undefined, '加载系统信息失败');
 
-export const testDbConnection = async (): Promise<{ ok: boolean; version?: string; latencyMs?: number; error?: string }> =>
-  (await apiFetch('/api/system/db-test', { method: 'POST' })).json() as Promise<{ ok: boolean; version?: string; latencyMs?: number; error?: string }>;
+export async function testDbConnection(): Promise<{ ok: boolean; version?: string; latencyMs?: number; error?: string }> {
+  const res = await apiFetch('/api/system/db-test', { method: 'POST' });
+  const body = (await res.json().catch(() => ({}))) as { ok?: boolean; version?: string; latencyMs?: number; error?: string };
+  if (!res.ok) return { ok: false, error: body.error ?? `数据库连接测试失败 (HTTP ${res.status})` };
+  return { ok: Boolean(body.ok), version: body.version, latencyMs: body.latencyMs, error: body.error };
+}
 
-export const initDb = async (): Promise<{ ok: boolean; code?: number; error?: string }> =>
-  (await apiFetch('/api/system/db-init', { method: 'POST' })).json() as Promise<{ ok: boolean; code?: number; error?: string }>;
+export async function initDb(): Promise<{ ok: boolean; code?: number; error?: string }> {
+  const res = await apiFetch('/api/system/db-init', { method: 'POST' });
+  const body = (await res.json().catch(() => ({}))) as { ok?: boolean; code?: number; error?: string };
+  if (!res.ok) return { ok: false, error: body.error ?? `数据库初始化失败 (HTTP ${res.status})` };
+  return { ok: Boolean(body.ok), code: body.code, error: body.error };
+}
 
-/** B6 全量配置备份下载（含用户/北向凭据，admin） */
+/** B6 全量配置备份下载（admin） */
 export async function downloadConfigBackup(): Promise<void> {
   const res = await apiFetch('/api/system/config-backup');
-  if (!res.ok) throw new Error('backup failed');
+  if (!res.ok) throw await parseError(res, '导出配置备份失败');
   const blob = await res.blob();
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -835,29 +1209,289 @@ export async function downloadConfigBackup(): Promise<void> {
 export async function restoreConfigBackup(
   bundle: unknown,
 ): Promise<{ counts?: { channels: number; tags: number }; secretsMissing?: string[] }> {
-  const res = await apiFetch('/api/system/config-restore', jsonPost(bundle));
-  const body = (await res.json().catch(() => ({}))) as {
+  const body = await apiJson<{
     ok?: boolean;
     error?: string;
     counts?: { channels: number; tags: number };
-    // 备份默认不含口令；本机也没有的口令列在这里，需重新填写。
     secretsMissing?: string[];
-  };
-  if (!res.ok || body.ok !== true) throw new Error(body.error ?? 'restore failed');
+  }>('/api/system/config-restore', jsonPost(bundle), '恢复配置失败');
+  if (body.ok !== true) throw new ApiError(body.error ?? '恢复配置失败', 500);
   return body;
 }
 
 export const factoryReset = async (purgeStorage = false): Promise<Response> =>
   apiFetch('/api/system/factory-reset', jsonPost({ confirm: 'RESET', purgeStorage }));
 
-export const fetchNorthbound = async (): Promise<{ config: NorthboundConfig; status: NorthboundStatus }> =>
-  (await apiFetch('/api/northbound')).json() as Promise<{ config: NorthboundConfig; status: NorthboundStatus }>;
+export const fetchNorthbound = (): Promise<{ config: NorthboundConfig; status: NorthboundStatus }> =>
+  apiJson<{ config: NorthboundConfig; status: NorthboundStatus }>('/api/northbound', undefined, '加载北向配置失败');
 
-export const saveNorthbound = async (config: NorthboundConfig): Promise<{ config: NorthboundConfig; status: NorthboundStatus }> => {
-  const res = await apiFetch('/api/northbound', jsonPut(config));
-  return (await res.json()) as { config: NorthboundConfig; status: NorthboundStatus };
+export const saveNorthbound = (config: NorthboundConfig): Promise<{ config: NorthboundConfig; status: NorthboundStatus }> =>
+  apiJson<{ config: NorthboundConfig; status: NorthboundStatus }>('/api/northbound', jsonPut(config), '保存北向配置失败');
+
+export const rebirthNorthbound = (): Promise<void> =>
+  apiVoid('/api/northbound/rebirth', { method: 'POST' }, '发送 Rebirth 失败');
+
+// ===== 多时序库管理（Multi-TSDB Stage 1）=====
+
+export interface DatabaseCapabilities {
+  read: boolean;
+  snapshots: boolean;
+  alarms: boolean;
+  retention: boolean;
+  schemaInspect: boolean;
+  queryExplorer: boolean;
+  purge: boolean;
+}
+
+export interface DatabaseParamField {
+  key: string;
+  label: string;
+  labelEn: string;
+  type: 'text' | 'url' | 'password' | 'number' | 'select';
+  required?: boolean;
+  secret?: boolean;
+  placeholder?: string;
+  defaultValue?: string | number;
+  options?: string[];
+  helpText?: string;
+  helpTextEn?: string;
+}
+
+export interface DatabaseQueryTemplate {
+  label: string;
+  labelEn: string;
+  query: string;
+}
+
+export interface DatabaseDriverDescriptor {
+  kind: string;
+  displayName: string;
+  category: 'tsdb' | 'embedded' | 'relational';
+  description: string;
+  descriptionEn: string;
+  targetLabel: string;
+  targetLabelEn: string;
+  queryLanguage?: string;
+  queryTemplates?: DatabaseQueryTemplate[];
+  available: boolean;
+  stageHint?: string;
+  capabilities: DatabaseCapabilities;
+  fields: DatabaseParamField[];
+  defaultParams: Record<string, unknown>;
+}
+
+export interface DatabaseRoutingPolicy {
+  mode: 'all' | 'channels' | 'rules_only' | 'disabled';
+  channelIds?: string[];
+  writeAlarms: boolean;
+  isPrimaryReader: boolean;
+}
+
+export interface DatabaseSinkStatus {
+  id: string;
+  name: string;
+  driver: string;
+  source: 'config' | 'env' | 'builtin';
+  enabled: boolean;
+  readOnly?: boolean;
+  state: 'online' | 'offline' | 'disabled' | 'degraded';
+  endpoint?: string;
+  database?: string;
+  isPrimaryReader: boolean;
+  routingMode: string;
+  writeAlarms: boolean;
+  capabilities: DatabaseCapabilities;
+  queued: number;
+  alarmQueued: number;
+  maxQueue: number;
+  written: number;
+  dropped: number;
+  writeRatePerMin: number;
+  lastFlushAt?: number;
+  lastFlushLatencyMs?: number;
+  error?: string;
+}
+
+export interface DatabaseSink {
+  id: string;
+  name: string;
+  driver: string;
+  enabled: boolean;
+  source: 'config' | 'env' | 'builtin';
+  readOnly?: boolean;
+  maxQueue: number;
+  params: Record<string, unknown>;
+  routing: DatabaseRoutingPolicy;
+  status: DatabaseSinkStatus;
+}
+
+export interface DatabaseSummary {
+  total: number;
+  external: number;
+  enabled: number;
+  online: number;
+  totalQueued: number;
+  totalWritten: number;
+  totalDropped: number;
+  primaryReaderId: string;
+}
+
+export interface DatabaseListResponse {
+  ok: boolean;
+  sinks: DatabaseSink[];
+  summary: DatabaseSummary;
+}
+
+export interface DatabaseTestStep {
+  name: string;
+  label: string;
+  ok: boolean;
+  latencyMs: number;
+  detail?: string;
+}
+
+export interface DatabaseTestReport {
+  ok: boolean;
+  latencyMs: number;
+  version?: string;
+  error?: string;
+  steps: DatabaseTestStep[];
+}
+
+export interface DatabaseTableInfo {
+  name: string;
+  kind: string;
+  rows: number;
+  subtables?: number;
+  extra?: string;
+}
+
+export interface DatabaseSchemaOverview {
+  database: string;
+  engine: string;
+  version?: string;
+  retentionDays?: number;
+  sizeBytes?: number;
+  tableCount: number;
+  subtableCount?: number;
+  tables: DatabaseTableInfo[];
+  note?: string;
+}
+
+export interface DatabaseOutboxPreviewItem {
+  id: number;
+  tagId: string;
+  tagName: string;
+  channel: string;
+  dataType: string;
+  value: number;
+  quality: string;
+  strVal?: string;
+  ts: number;
+}
+
+export interface DatabaseOutboxSnapshot {
+  sinkId: string;
+  queued: number;
+  alarmQueued: number;
+  maxQueue: number;
+  written: number;
+  dropped: number;
+  lastFlushAt?: number;
+  lastFlushLatencyMs?: number;
+  lastError?: string;
+  preview: DatabaseOutboxPreviewItem[];
+}
+
+export interface DatabaseSinkInput {
+  id?: string;
+  name: string;
+  driver: string;
+  enabled: boolean;
+  maxQueue?: number;
+  params: Record<string, unknown>;
+  routing: DatabaseRoutingPolicy;
+}
+
+export async function fetchDatabaseDrivers(): Promise<DatabaseDriverDescriptor[]> {
+  const body = await apiJson<{ ok: boolean; drivers: DatabaseDriverDescriptor[] }>(
+    '/api/databases/drivers',
+    undefined,
+    '加载数据库驱动目录失败',
+  );
+  return body.drivers ?? [];
+}
+
+export const fetchDatabases = (): Promise<DatabaseListResponse> =>
+  apiJson<DatabaseListResponse>('/api/databases', undefined, '加载数据库列表失败');
+
+export const createDatabase = (input: DatabaseSinkInput): Promise<DatabaseSink> =>
+  apiJson<DatabaseSink>('/api/databases', jsonPost(input), '创建数据源失败');
+
+export const updateDatabase = (id: string, patch: Partial<DatabaseSinkInput>): Promise<DatabaseSink> =>
+  apiJson<DatabaseSink>(`/api/databases/${enc(id)}`, jsonPut(patch), '更新数据源失败');
+
+export const deleteDatabase = (id: string, opts?: { force?: boolean; purgeOutbox?: boolean }): Promise<void> => {
+  const params = new URLSearchParams();
+  if (opts?.force) params.set('force', '1');
+  if (opts?.purgeOutbox) params.set('purgeOutbox', '1');
+  const q = params.toString();
+  return apiVoid(`/api/databases/${enc(id)}${q ? `?${q}` : ''}`, { method: 'DELETE' }, '删除数据源失败');
 };
 
-export const rebirthNorthbound = async (): Promise<void> => {
-  await apiFetch('/api/northbound/rebirth', { method: 'POST' });
-};
+export const testDatabaseAdHoc = (input: DatabaseSinkInput): Promise<{ ok: boolean; report: DatabaseTestReport }> =>
+  apiJson<{ ok: boolean; report: DatabaseTestReport }>('/api/databases/test', jsonPost(input), '连通性测试失败');
+
+export const testDatabaseById = (id: string): Promise<{ ok: boolean; report: DatabaseTestReport }> =>
+  apiJson<{ ok: boolean; report: DatabaseTestReport }>(`/api/databases/${enc(id)}/test`, { method: 'POST' }, '连通性测试失败');
+
+export const initDatabaseById = (id: string): Promise<{ ok: boolean }> =>
+  apiJson<{ ok: boolean }>(`/api/databases/${enc(id)}/init`, { method: 'POST' }, '初始化库表失败');
+
+export async function fetchDatabaseSchema(id: string): Promise<DatabaseSchemaOverview> {
+  const body = await apiJson<{ ok: boolean; schema: DatabaseSchemaOverview }>(
+    `/api/databases/${enc(id)}/schema`,
+    undefined,
+    '获取库表结构失败',
+  );
+  return body.schema;
+}
+
+export const updateDatabaseRetention = (id: string, keepDays: number): Promise<{ ok: boolean; keepDays: number }> =>
+  apiJson<{ ok: boolean; keepDays: number }>(`/api/databases/${enc(id)}/retention`, jsonPut({ keepDays }), '更新数据留存策略失败');
+
+export async function fetchDatabaseOutbox(id: string, limit = 50): Promise<DatabaseOutboxSnapshot> {
+  const body = await apiJson<{ ok: boolean; outbox: DatabaseOutboxSnapshot }>(
+    `/api/databases/${enc(id)}/outbox?limit=${enc(limit)}`,
+    undefined,
+    '获取离线队列状态失败',
+  );
+  return body.outbox;
+}
+
+export const flushDatabaseOutbox = (id: string): Promise<{ ok: boolean; outbox: DatabaseOutboxSnapshot }> =>
+  apiJson<{ ok: boolean; outbox: DatabaseOutboxSnapshot }>(`/api/databases/${enc(id)}/outbox/flush`, { method: 'POST' }, '手动补传失败');
+
+export const purgeDatabaseOutbox = (id: string): Promise<{ ok: boolean; purged: number }> =>
+  apiJson<{ ok: boolean; purged: number }>(`/api/databases/${enc(id)}/outbox/purge`, jsonPost({ confirm: 'PURGE' }), '清空积压队列失败');
+
+export interface DatabaseQueryResult {
+  columns: string[];
+  rows: unknown[][];
+  rowCount: number;
+  truncated: boolean;
+  durationMs: number;
+}
+
+export async function executeDatabaseQuery(
+  id: string,
+  query: string,
+  maxRows = 100,
+): Promise<DatabaseQueryResult> {
+  const body = await apiJson<{ ok: boolean; result: DatabaseQueryResult; error?: string }>(
+    `/api/databases/${enc(id)}/query`,
+    jsonPost({ query, maxRows }),
+    '只读查询失败',
+  );
+  return body.result;
+}

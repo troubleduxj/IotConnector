@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	maxRequestBytes    = 256 * 1024
+	maxRequestBytes    = 1024 * 1024
 	maxCodeBytes       = 64 * 1024
 	maxOutputBytes     = 64 * 1024
 	maxOutputLineBytes = 2 * 1024

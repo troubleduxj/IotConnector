@@ -208,3 +208,79 @@ func TestOpenAPIDocListsImportRoute(t *testing.T) {
 		t.Fatalf("missing post operation: %v", importPath)
 	}
 }
+
+func TestOpenAPISpecValidityAndCoverage(t *testing.T) {
+	server := newChannelIOServer(t)
+	handler := server.Handler()
+	response := serve(handler, authedRequest(http.MethodGet, "/api/system/openapi.json", ""))
+	if response.Code != http.StatusOK {
+		t.Fatalf("openapi status %d: %s", response.Code, response.Body.String())
+	}
+	doc := decodeBody(t, response.Body.Bytes())
+	components, _ := doc["components"].(map[string]any)
+	schemas, _ := components["schemas"].(map[string]any)
+	if len(schemas) < 20 {
+		t.Fatalf("expected >= 20 OpenAPI schemas, got %d", len(schemas))
+	}
+
+	// 校验所有 $ref 目标均存在于 components.schemas 中，且不存在 schema: null
+	var walkRefs func(v any, loc string)
+	walkRefs = func(v any, loc string) {
+		switch typed := v.(type) {
+		case map[string]any:
+			for k, val := range typed {
+				if k == "schema" && val == nil {
+					t.Errorf("null schema at %s", loc)
+				}
+				if k == "$ref" {
+					ref, _ := val.(string)
+					const prefix = "#/components/schemas/"
+					if !strings.HasPrefix(ref, prefix) {
+						t.Errorf("unexpected $ref %q at %s", ref, loc)
+						continue
+					}
+					name := strings.TrimPrefix(ref, prefix)
+					if _, exists := schemas[name]; !exists {
+						t.Errorf("broken $ref %q at %s", ref, loc)
+					}
+				}
+				walkRefs(val, loc+"."+k)
+			}
+		case []any:
+			for i, item := range typed {
+				walkRefs(item, loc+"["+string(rune('0'+i%10))+"]")
+			}
+		}
+	}
+	walkRefs(doc, "root")
+
+	// 校验每条路由均具备 tags、x-min-role，且所有 {param} 均声明了 path parameter
+	paths, _ := doc["paths"].(map[string]any)
+	for pattern := range server.RoutePolicies() {
+		parts := strings.SplitN(pattern, " ", 2)
+		method, path := strings.ToLower(parts[0]), parts[1]
+		pathObj, ok := paths[path].(map[string]any)
+		if !ok {
+			t.Errorf("missing path in OpenAPI: %s", path)
+			continue
+		}
+		op, ok := pathObj[method].(map[string]any)
+		if !ok {
+			t.Errorf("missing op in OpenAPI: %s", pattern)
+			continue
+		}
+		tags, _ := op["tags"].([]any)
+		if len(tags) == 0 {
+			t.Errorf("missing OpenAPI tags on %s", pattern)
+		}
+		if role, _ := op["x-min-role"].(string); role == "" {
+			t.Errorf("missing x-min-role on %s", pattern)
+		}
+		if strings.Contains(path, "{") {
+			params, _ := op["parameters"].([]any)
+			if len(params) == 0 {
+				t.Errorf("path %s has placeholders but no OpenAPI parameters", pattern)
+			}
+		}
+	}
+}

@@ -236,3 +236,99 @@ func TestFlushInitializesFreshDatabaseOnce(t *testing.T) {
 		t.Fatalf("CREATE DATABASE sent %d times, want 1", n)
 	}
 }
+
+func TestFlushAlarmOnlyQueueDoesNotEmitEmptyInsertSQL(t *testing.T) {
+	var emptyInserts atomic.Int32
+	var alarmInserts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		sql := strings.TrimSpace(string(bodyBytes))
+		if sql == "INSERT INTO" || sql == "INSERT INTO " {
+			emptyInserts.Add(1)
+			http.Error(w, "syntax error", http.StatusBadRequest)
+			return
+		}
+		if strings.Contains(sql, "INSERT INTO") && strings.Contains(sql, "alarm_events") {
+			alarmInserts.Add(1)
+		}
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"msg":"success"}`))
+	}))
+	defer server.Close()
+
+	writer := New(Config{URL: server.URL, User: "root", Password: "p", Database: "factory_bridge", SuperTable: "st_factory_equipment"})
+	writer.EnqueueAlarmEvent(AlarmEvent{ID: "alm-1", RuleID: "r1", TagID: "t1", TagName: "Temp", Channel: "ch1", State: "Active", Kind: "high", Threshold: 80, Value: 95, Timestamp: 1000, Message: "high"})
+
+	if err := writer.Flush(context.Background()); err != nil {
+		t.Fatalf("first flush failed: %v", err)
+	}
+	// Second flush must be a no-op (alarm was dequeued, no duplicate alarm writes).
+	if err := writer.Flush(context.Background()); err != nil {
+		t.Fatalf("second flush failed: %v", err)
+	}
+	if emptyInserts.Load() != 0 {
+		t.Fatalf("empty INSERT INTO SQL was sent %d times", emptyInserts.Load())
+	}
+	if alarmInserts.Load() != 1 {
+		t.Fatalf("alarm inserted %d times, want 1", alarmInserts.Load())
+	}
+}
+
+func TestWriterV2SchemaStringQualityIntervalAndMissingTable(t *testing.T) {
+	var seenSQL []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		sql := strings.TrimSpace(string(bodyBytes))
+		seenSQL = append(seenSQL, sql)
+		w.Header().Set("content-type", "application/json")
+		if strings.Contains(sql, ChildTableName("missing-tag")) {
+			_, _ = w.Write([]byte(`{"code":9731,"desc":"Table does not exist"}`))
+			return
+		}
+		if strings.Contains(sql, "INTERVAL(60s)") {
+			_, _ = w.Write([]byte(`{"code":0,"data":[[1700000000000,25.5,20.0,30.0,12]]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"msg":"success"}`))
+	}))
+	defer server.Close()
+
+	writer := New(Config{URL: server.URL, User: "root", Password: "p", Database: "factory_bridge", SuperTable: "st_factory_equipment"})
+	// Enqueue both a numeric sample with Uncertain quality and a String sample
+	writer.Enqueue(
+		acquisition.Tag{ID: "tag-num", Name: "Temp", ChannelID: "ch-1", DataType: "Float"},
+		acquisition.Sample{TagID: "tag-num", SampledAt: 1000, Value: acquisition.NumberValue(25.5), Quality: acquisition.QualityUncertain},
+	)
+	writer.Enqueue(
+		acquisition.Tag{ID: "tag-str", Name: "BatchCode", ChannelID: "ch-1", DataType: "String"},
+		acquisition.Sample{TagID: "tag-str", SampledAt: 2000, Value: acquisition.StringValue("LOT-42"), Quality: acquisition.QualityGood},
+	)
+	if err := writer.Flush(context.Background()); err != nil {
+		t.Fatalf("flush v2 failed: %v", err)
+	}
+	joined := strings.Join(seenSQL, "\n")
+	if !strings.Contains(joined, "quality TINYINT, str_val NCHAR(256)") {
+		t.Fatalf("expected v2 super-table schema, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, ChildTableName("tag-num")) || !strings.Contains(joined, ChildTableName("tag-str")) {
+		t.Fatalf("expected tag.ID-based subtables, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "VALUES (2000,NULL,0,'LOT-42')") {
+		t.Fatalf("expected String sample written to str_val with NULL val, got:\n%s", joined)
+	}
+
+	// QueryHistory with INTERVAL(60s) and one missing subtable must not fail
+	res, err := writer.QueryHistory(context.Background(), []QueryTag{
+		{ID: "missing-tag", Name: "DoesNotExist"},
+		{ID: "tag-num", Name: "Temp"},
+	}, 1000, 9999999999999, 60)
+	if err != nil {
+		t.Fatalf("QueryHistory failed despite missing-table tolerance: %v", err)
+	}
+	if len(res["missing-tag"]) != 0 {
+		t.Fatalf("expected empty slice for missing tag, got %#v", res["missing-tag"])
+	}
+	if len(res["tag-num"]) != 1 || res["tag-num"][0].Value != 25.5 || res["tag-num"][0].Count != 12 {
+		t.Fatalf("unexpected downsampled series: %#v", res["tag-num"])
+	}
+}

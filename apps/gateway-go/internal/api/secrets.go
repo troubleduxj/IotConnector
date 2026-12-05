@@ -3,6 +3,8 @@ package api
 import (
 	"net/url"
 	"strings"
+
+	"github.com/factorybridge/iotconnector/gateway-go/internal/domain"
 )
 
 // 敏感字段只写不读（B4）：GET 接口把这些键清空，并附带 <key>Set 布尔值告诉界面是否已配置；
@@ -16,7 +18,9 @@ var secretKeys = map[string]bool{
 	"secret":       true,
 	"token":        true,
 	"apikey":       true,
+	"ingesttoken":  true,
 	"passwordhash": true,
+	"community":    true,
 }
 
 // webhook 地址本身就是凭据（钉钉、企微的 access_token 在 URL 里），同样只写不读。
@@ -29,7 +33,7 @@ func isSecretKey(key string) bool {
 	return secretKeys[lower] || secretURLKeys[lower]
 }
 
-// redactSecrets 返回深拷贝，敏感字段置空并加 <key>Set 标记。不修改输入。
+// redactSecrets 返回深拷贝，敏感字段置空并加 <key>Set 标记；同时剥离 URL 字段内嵌凭据。不修改输入。
 func redactSecrets(value any) any {
 	switch typed := value.(type) {
 	case map[string]any:
@@ -39,6 +43,10 @@ func redactSecrets(value any) any {
 				text, _ := item.(string)
 				out[key] = ""
 				out[key+"Set"] = text != ""
+				continue
+			}
+			if text, ok := item.(string); ok && strings.Contains(text, "://") && strings.Contains(text, "@") {
+				out[key] = redactURLCredentials(text)
 				continue
 			}
 			out[key] = redactSecrets(item)
@@ -85,4 +93,22 @@ func redactURLCredentials(raw string) string {
 	}
 	u.User = nil
 	return u.String()
+}
+
+func redactChannel(ch domain.Channel) domain.Channel {
+	out := ch
+	if ch.Params != nil {
+		if redacted, ok := redactSecrets(ch.Params).(map[string]any); ok {
+			out.Params = redacted
+		}
+	}
+	return out
+}
+
+func redactChannels(channels []domain.Channel) []domain.Channel {
+	out := make([]domain.Channel, len(channels))
+	for i, ch := range channels {
+		out[i] = redactChannel(ch)
+	}
+	return out
 }

@@ -14,18 +14,22 @@ func (w *Writer) loadQueue() {
 	if w.cfg.StateDB == nil {
 		return
 	}
+	sinkID := w.cfg.SinkID
+	if sinkID == "" {
+		sinkID = "default"
+	}
 	ctx := context.Background()
-	rows, err := w.cfg.StateDB.QueryContext(ctx, `SELECT id, tag_id, tag_name, channel, data_type, value, ts FROM outbox_points ORDER BY id`)
+	rows, err := w.cfg.StateDB.QueryContext(ctx, `SELECT id, tag_id, tag_name, channel, data_type, value, quality, str_val, ts FROM outbox_points WHERE sink_id = ? ORDER BY id`, sinkID)
 	if err == nil {
 		for rows.Next() {
 			var p point
-			if rows.Scan(&p.id, &p.TagID, &p.TagName, &p.Channel, &p.DataType, &p.Value, &p.Timestamp) == nil {
+			if rows.Scan(&p.id, &p.TagID, &p.TagName, &p.Channel, &p.DataType, &p.Value, &p.Quality, &p.StrVal, &p.Timestamp) == nil {
 				w.queue = append(w.queue, p)
 			}
 		}
 		rows.Close()
 	}
-	alarmRows, err := w.cfg.StateDB.QueryContext(ctx, `SELECT id, payload FROM outbox_alarms ORDER BY id`)
+	alarmRows, err := w.cfg.StateDB.QueryContext(ctx, `SELECT id, payload FROM outbox_alarms WHERE sink_id = ? ORDER BY id`, sinkID)
 	if err == nil {
 		for alarmRows.Next() {
 			var item queuedAlarm
@@ -71,13 +75,13 @@ func (w *Writer) importLegacyPoints(ctx context.Context) {
 			w.nextPoint++
 			p.id = w.nextPoint
 			w.queue = append(w.queue, p)
-			w.cfg.State.Exec(`INSERT INTO outbox_points(id, tag_id, tag_name, channel, data_type, value, ts) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				p.id, p.TagID, p.TagName, p.Channel, p.DataType, p.Value, p.Timestamp)
+			w.cfg.State.Exec(`INSERT INTO outbox_points(id, sink_id, tag_id, tag_name, channel, data_type, value, quality, str_val, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				p.id, w.cfg.SinkID, p.TagID, p.TagName, p.Channel, p.DataType, p.Value, p.Quality, p.StrVal, p.Timestamp)
 		}
 	}
 	if over := len(w.queue) - w.cfg.MaxQueue; over > 0 {
 		w.queue = w.queue[over:]
-		w.cfg.State.Exec(`DELETE FROM outbox_points WHERE id < ?`, w.queue[0].id)
+		w.cfg.State.Exec(`DELETE FROM outbox_points WHERE sink_id = ? AND id < ?`, w.cfg.SinkID, w.queue[0].id)
 	}
 	// 必须先确认落盘再改名原文件；失败时保留原文件，下次启动重试
 	if err := w.cfg.State.Flush(ctx); err != nil {
@@ -107,7 +111,7 @@ func (w *Writer) importLegacyAlarms(ctx context.Context) {
 		}
 		w.nextAlarm++
 		w.alarmQueue = append(w.alarmQueue, queuedAlarm{id: w.nextAlarm, event: event})
-		w.cfg.State.Exec(`INSERT INTO outbox_alarms(id, payload) VALUES (?, ?)`, w.nextAlarm, string(payload))
+		w.cfg.State.Exec(`INSERT INTO outbox_alarms(id, sink_id, payload) VALUES (?, ?, ?)`, w.nextAlarm, w.cfg.SinkID, string(payload))
 	}
 	if w.cfg.State.Flush(ctx) == nil {
 		_ = os.Rename(w.cfg.AlarmQueueFile, w.cfg.AlarmQueueFile+".migrated")

@@ -33,6 +33,7 @@ type Engine struct {
 	previousStates     map[string]string
 	stats              map[string]*channelStats
 	tagChannel         map[string]string
+	tagIndex           map[string]Tag
 }
 
 // RuntimeMetrics is the low-cardinality acquisition health snapshot exposed by
@@ -64,6 +65,7 @@ func NewEngine(channels []Channel, tags []Tag, factory DriverFactory) *Engine {
 		previousStates: make(map[string]string),
 		factory:        factory,
 		tagChannel:     buildTagChannel(tags),
+		tagIndex:       buildTagIndex(tags),
 	}
 }
 
@@ -86,8 +88,28 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.runCtx = ctx
 	channels := append([]Channel(nil), e.channels...)
 	e.mu.Unlock()
+	enabledCount := 0
+	for _, ch := range channels {
+		if ch.Enabled {
+			enabledCount++
+		}
+	}
+	slot := 0
 	for _, channel := range channels {
-		e.startChannel(ctx, channel, e.tagsForChannel(channel.ID))
+		startCtx := ctx
+		if channel.Enabled && enabledCount > 1 {
+			intervalMs := channel.PollIntervalMs
+			if intervalMs < 200 {
+				intervalMs = 200
+			}
+			// 将各通道首次轮询相位均匀错开，避免同一毫秒并发冲击网络/PLC（FR-M3-01）
+			offsetMs := (slot * intervalMs) / enabledCount
+			if offsetMs > 0 {
+				startCtx = WithStartOffset(ctx, time.Duration(offsetMs)*time.Millisecond)
+			}
+			slot++
+		}
+		e.startChannel(startCtx, channel, e.tagsForChannel(channel.ID))
 	}
 	return nil
 }
@@ -115,7 +137,6 @@ func (e *Engine) startChannel(ctx context.Context, channel Channel, channelTags 
 		e.setStatus(ChannelStatus{ID: channel.ID, State: "error", Detail: err.Error()})
 		return
 	}
-	e.setStatus(ChannelStatus{ID: channel.ID, State: "online"})
 }
 
 // Apply 切换到新的通道与位号配置，只重启有变化的通道（C5）。
@@ -183,6 +204,7 @@ func (e *Engine) Apply(ctx context.Context, channels []Channel, tags []Tag) ([]s
 	e.channels = append([]Channel(nil), channels...)
 	e.tags = append([]Tag(nil), tags...)
 	e.tagChannel = buildTagChannel(tags)
+	e.tagIndex = buildTagIndex(tags)
 	e.mu.Unlock()
 
 	restarted := make([]string, 0, len(changed))
@@ -229,6 +251,7 @@ func (e *Engine) Reload(ctx context.Context, channels []Channel, tags []Tag) err
 	e.channels = append([]Channel(nil), channels...)
 	e.tags = append([]Tag(nil), tags...)
 	e.tagChannel = buildTagChannel(tags)
+	e.tagIndex = buildTagIndex(tags)
 	e.drivers = make(map[string]Driver)
 	e.statuses = make(map[string]ChannelStatus)
 	e.snapshots = make(map[string]Sample)
@@ -343,16 +366,52 @@ func (e *Engine) Metrics() RuntimeMetrics {
 	return metrics
 }
 
-func (e *Engine) Write(ctx context.Context, tagID string, value Value) error {
+// TestChannel runs a real protocol handshake/probe via Driver.Test for the given
+// channel ID, returning the measured round-trip latency and any error.
+func (e *Engine) TestChannel(ctx context.Context, channelID string) (time.Duration, ChannelStatus, error) {
 	e.mu.RLock()
-	var tag Tag
+	var ch Channel
 	var found bool
-	for _, candidate := range e.tags {
-		if candidate.ID == tagID {
-			tag, found = candidate, true
+	for _, c := range e.channels {
+		if c.ID == channelID {
+			ch, found = c, true
 			break
 		}
 	}
+	driver := e.drivers[channelID]
+	status := e.statuses[channelID]
+	factory := e.factory
+	e.mu.RUnlock()
+	if !found {
+		return 0, ChannelStatus{}, fmt.Errorf("channel not found: %s", channelID)
+	}
+	channelTags := e.tagsForChannel(channelID)
+	tempDriver := false
+	if driver == nil {
+		if factory == nil {
+			return 0, status, fmt.Errorf("driver factory unavailable")
+		}
+		driver = factory(ch, channelTags, func(Sample) {}, func(ChannelStatus) {})
+		if driver == nil {
+			return 0, status, fmt.Errorf("no driver available for protocol %s", ch.Protocol)
+		}
+		tempDriver = true
+		defer driver.Stop(context.Background())
+	}
+	started := time.Now()
+	err := driver.Test(ctx, channelTags)
+	rtt := time.Since(started)
+	if !tempDriver {
+		e.mu.RLock()
+		status = e.statuses[channelID]
+		e.mu.RUnlock()
+	}
+	return rtt, status, err
+}
+
+func (e *Engine) Write(ctx context.Context, tagID string, value Value) error {
+	e.mu.RLock()
+	tag, found := e.tagIndex[tagID]
 	driver := e.drivers[tag.ChannelID]
 	e.mu.RUnlock()
 	if !found {
@@ -361,14 +420,28 @@ func (e *Engine) Write(ctx context.Context, tagID string, value Value) error {
 	if driver == nil {
 		return fmt.Errorf("channel driver unavailable: %s", tag.ChannelID)
 	}
-	if err := driver.Write(ctx, tag, value); err != nil {
+	rawValue, err := invertScaleAndCheckLimits(tag, value)
+	if err != nil {
 		return err
 	}
-	e.publish(Sample{TagID: tag.ID, Value: value, Quality: QualityGood, SampledAt: time.Now().UnixMilli(), ReceivedAt: time.Now().UnixMilli()})
+	if err := driver.Write(ctx, tag, rawValue); err != nil {
+		return err
+	}
+	e.publishNormalized(Sample{TagID: tag.ID, Value: value, Quality: QualityGood, SampledAt: time.Now().UnixMilli(), ReceivedAt: time.Now().UnixMilli()})
 	return nil
 }
 
 func (e *Engine) publish(sample Sample) {
+	e.mu.RLock()
+	tag, hasTag := e.tagIndex[sample.TagID]
+	e.mu.RUnlock()
+	if hasTag && sample.Quality != QualityBad {
+		sample.Value = applyScale(tag, sample.Value)
+	}
+	e.publishNormalized(sample)
+}
+
+func (e *Engine) publishNormalized(sample Sample) {
 	if sample.ReceivedAt == 0 {
 		sample.ReceivedAt = time.Now().UnixMilli()
 	}
@@ -383,6 +456,49 @@ func (e *Engine) publish(sample Sample) {
 	}
 }
 
+func applyScale(tag Tag, v Value) Value {
+	if v.Number == nil {
+		return v
+	}
+	if tag.Scale == 0 && tag.Offset == 0 {
+		return v
+	}
+	scale := tag.Scale
+	if scale == 0 {
+		scale = 1
+	}
+	return NumberValue((*v.Number)*scale + tag.Offset)
+}
+
+func invertScaleAndCheckLimits(tag Tag, eng Value) (Value, error) {
+	if eng.Number == nil {
+		return eng, nil
+	}
+	val := *eng.Number
+	if tag.EngMin != nil && val < *tag.EngMin {
+		return Value{}, fmt.Errorf("value %g is below engineering minimum %g", val, *tag.EngMin)
+	}
+	if tag.EngMax != nil && val > *tag.EngMax {
+		return Value{}, fmt.Errorf("value %g exceeds engineering maximum %g", val, *tag.EngMax)
+	}
+	if tag.Scale == 0 && tag.Offset == 0 {
+		return eng, nil
+	}
+	scale := tag.Scale
+	if scale == 0 {
+		scale = 1
+	}
+	return NumberValue((val - tag.Offset) / scale), nil
+}
+
+func buildTagIndex(tags []Tag) map[string]Tag {
+	m := make(map[string]Tag, len(tags))
+	for _, t := range tags {
+		m[t.ID] = t
+	}
+	return m
+}
+
 func (e *Engine) setStatus(status ChannelStatus) {
 	e.mu.Lock()
 	e.statusUpdates++
@@ -393,7 +509,13 @@ func (e *Engine) setStatus(status ChannelStatus) {
 	if status.State == "online" && previous == "offline" {
 		e.recoveries++
 	}
-	latency, hasLatency := statusLatency(status.Detail)
+	var latency int64
+	var hasLatency bool
+	if status.CycleMs != nil && *status.CycleMs >= 0 {
+		latency, hasLatency = *status.CycleMs, true
+	} else {
+		latency, hasLatency = statusLatency(status.Detail)
+	}
 	if hasLatency {
 		e.latencyTotalMs += uint64(latency)
 		e.latencySamples++

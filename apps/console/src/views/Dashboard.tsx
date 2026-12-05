@@ -12,15 +12,16 @@ import {
   SlidersHorizontal, TrendingUp, X,
 } from 'lucide-react';
 import {
-  ackAlarm, fetchAlarms, fetchConfig, fetchHistory, fetchScheduler,
-  type AlarmsResponse, type GatewayChannel, type GatewayTag, type SchedulerStats,
+  ackAlarm, fetchAlarms, fetchConfig, fetchDatabases, fetchHistory, fetchScheduler,
+  type AlarmsResponse, type DatabaseListResponse, type GatewayChannel, type GatewayTag, type SchedulerStats,
 } from '../api';
 import { PROTOCOL_CONFIGS, type Protocol } from '../shared';
 import { useRuntime } from '../store/runtime';
 import { useI18n } from '../i18n';
+import { useAuth, ROLE_MIN_HINT } from '../auth';
 import { alarmKindSymbol } from '../components/alarmKind';
 
-export type DashboardNavTarget = 'devices' | 'diagnostics' | 'alarms' | 'historian';
+export type DashboardNavTarget = 'devices' | 'diagnostics' | 'alarms' | 'historian' | 'databases';
 
 /** 时长格式化：zh「2分14秒」/ en「2m 14s」；超 1h 显示「1h 5m」 */
 function fmtDuration(ms: number, lang: string): string {
@@ -73,15 +74,27 @@ function channelState(
 
 export default function Dashboard({ onNavigate }: { onNavigate?: (v: DashboardNavTarget) => void }): React.JSX.Element {
   const { t, lang } = useI18n();
-  const { liveValues, channels: wsChannels, storage, status: wsStatus, alarmSeq, connect } = useRuntime();
+  const { can } = useAuth();
+  const canAck = can('operator');
+  const openDeviceDetail = (channelId: string): void => {
+    window.location.hash = `/devices/${encodeURIComponent(channelId)}?mode=view`;
+  };
+  const liveValues = useRuntime((s) => s.liveValues);
+  const wsChannels = useRuntime((s) => s.channels);
+  const storage = useRuntime((s) => s.storage);
+  const wsStatus = useRuntime((s) => s.status);
+  const alarmSeq = useRuntime((s) => s.alarmSeq);
+  const connect = useRuntime((s) => s.connect);
 
   const [config, setConfig] = useState<{ channels: GatewayChannel[]; tags: GatewayTag[] } | null>(null);
   const [sched, setSched] = useState<SchedulerStats | null>(null);
   const [alarms, setAlarms] = useState<AlarmsResponse | null>(null);
+  const [dbList, setDbList] = useState<DatabaseListResponse | null>(null);
   const [now, setNow] = useState(Date.now());
   const rateRing = useRef<number[]>([]); // 吞吐迷你走势（最近 40 个 3s 采样）
 
   const loadAlarms = (): void => { fetchAlarms().then(setAlarms).catch(() => {}); };
+  const loadDatabases = (): void => { fetchDatabases().then(setDbList).catch(() => {}); };
   const loadSched = (): void => {
     fetchScheduler()
       .then((s) => {
@@ -98,7 +111,11 @@ export default function Dashboard({ onNavigate }: { onNavigate?: (v: DashboardNa
     fetchConfig().then(setConfig).catch(() => {});
     loadAlarms();
     loadSched();
-    const timer = setInterval(loadSched, 3000);
+    loadDatabases();
+    const timer = setInterval(() => {
+      loadSched();
+      loadDatabases();
+    }, 3000);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -130,7 +147,7 @@ export default function Dashboard({ onNavigate }: { onNavigate?: (v: DashboardNa
 
   const enabledChannels = channels.filter((c) => c.enabled);
   const onlineCount = enabledChannels.filter((c) => channelState(c.id, wsChannels, sched ?? undefined) === 'online').length;
-  const goodTags = allTags.filter((tg) => liveValues[tg.id]?.quality !== 'Bad' && liveValues[tg.id] !== undefined).length;
+  const goodTags = allTags.filter((tg) => liveValues[tg.id]?.quality === 'Good').length;
   const badTags = allTags.filter((tg) => liveValues[tg.id]?.quality === 'Bad').length;
   const longestAlarm = activeAlarms.length > 0
     ? activeAlarms.reduce((a, b) => (now - a.ts > now - b.ts ? a : b))
@@ -204,24 +221,53 @@ export default function Dashboard({ onNavigate }: { onNavigate?: (v: DashboardNa
           </div>
         </div>
 
-        {/* 存储管道 */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+        {/* 多时序库存储管道（点击直达数据库管理） */}
+        <button
+          type="button"
+          onClick={() => onNavigate?.('databases')}
+          title={t('dash.storage.manageHint')}
+          className="text-left bg-white p-4 rounded-xl border border-slate-200 shadow-sm hover:border-indigo-300 transition-colors group"
+        >
           <div className="flex items-center justify-between mb-1.5">
             <div className="text-slate-500 text-xs font-semibold uppercase tracking-wider">{t('dash.kpi.storage')}</div>
-            <Database className="w-4 h-4 text-slate-400" />
+            <Database className="w-4 h-4 text-slate-400 group-hover:text-indigo-500 transition-colors" />
           </div>
-          <div className="flex items-center gap-2">
-            <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-              storageState === 'online' ? 'bg-emerald-500' : storageState === 'offline' ? 'bg-amber-400' : 'bg-slate-300'
-            }`} />
-            <span className="text-lg font-bold">
-              {storageState ? t(`dash.storage.state.${storageState}`) : '—'}
-            </span>
-          </div>
-          <div className="text-xs mt-2 text-slate-500">
-            {storage ? t('dash.storage.queue', { queued: storage.queued, written: storage.written }) : '—'}
-          </div>
-        </div>
+          {dbList && dbList.sinks.length > 0 ? (
+            <>
+              <div className="text-2xl font-bold tabular-nums">
+                {dbList.summary.online}<span className="text-sm text-slate-400 font-medium"> / {dbList.summary.total}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                {dbList.sinks.map((sk) => (
+                  <span
+                    key={sk.id}
+                    title={`${sk.name} (${sk.driver}) · ${t(`db.state.${sk.status.state}`)}`}
+                    className={`w-2.5 h-2.5 rounded-full ${
+                      sk.status.state === 'online' ? 'bg-emerald-500' : sk.status.state === 'offline' ? 'bg-rose-400' : 'bg-slate-300'
+                    }`}
+                  />
+                ))}
+                <span className="text-[11px] text-slate-500 ml-0.5 truncate">
+                  {t('dash.storage.queue', { queued: dbList.summary.totalQueued, written: dbList.summary.totalWritten })}
+                </span>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center gap-2">
+                <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                  storageState === 'online' ? 'bg-emerald-500' : storageState === 'offline' ? 'bg-amber-400' : 'bg-slate-300'
+                }`} />
+                <span className="text-lg font-bold">
+                  {storageState ? t(`dash.storage.state.${storageState}`) : '—'}
+                </span>
+              </div>
+              <div className="text-xs mt-2 text-slate-500">
+                {storage ? t('dash.storage.queue', { queued: storage.queued, written: storage.written }) : '—'}
+              </div>
+            </>
+          )}
+        </button>
       </div>
 
       {/* ===== B 区：通道健康带（仅已创建通道） ===== */}
@@ -239,7 +285,7 @@ export default function Dashboard({ onNavigate }: { onNavigate?: (v: DashboardNa
             return (
               <button
                 key={ch.id}
-                onClick={() => onNavigate?.('devices')}
+                onClick={() => openDeviceDetail(ch.id)}
                 className={`text-left bg-white p-3 rounded-xl border border-slate-200 shadow-sm border-l-4 ${protocolBorderCls(ch.protocol)} transition-colors hover:border-slate-300 ${ch.enabled ? '' : 'opacity-55'}`}
               >
                 <div className="flex items-center justify-between gap-1 mb-1.5">
@@ -311,7 +357,7 @@ export default function Dashboard({ onNavigate }: { onNavigate?: (v: DashboardNa
             ) : (
               <div className="space-y-2">
                 {activeAlarms.map((a) => (
-                  <div key={a.id} className="px-3 py-2.5 rounded-lg bg-rose-50 border border-rose-200 flex items-center justify-between animate-in fade-in slide-in-from-top-2 duration-300">
+                  <div key={a.id} className="px-3 py-2.5 rounded-lg bg-rose-50 border border-rose-200 flex items-center justify-between transition-colors">
                     <div className="min-w-0">
                       <div className="text-xs font-bold text-rose-800 truncate flex items-center gap-1">
                         {a.kind === 'high' ? <ArrowUp className="w-3.5 h-3.5 shrink-0" /> : a.kind === 'low' ? <ArrowDown className="w-3.5 h-3.5 shrink-0 text-blue-500" /> : <Activity className="w-3.5 h-3.5 shrink-0 text-violet-500" />}
@@ -327,7 +373,9 @@ export default function Dashboard({ onNavigate }: { onNavigate?: (v: DashboardNa
                       {!a.ack && (
                         <button
                           onClick={() => void ackAlarm(a.id).then(loadAlarms).catch(() => {})}
-                          className="px-2 py-1 text-[11px] font-bold text-rose-700 bg-white border border-rose-300 rounded-md hover:bg-rose-100 transition-colors"
+                          disabled={!canAck}
+                          title={!canAck ? ROLE_MIN_HINT.operator : undefined}
+                          className="px-2 py-1 text-[11px] font-bold text-rose-700 bg-white border border-rose-300 rounded-md hover:bg-rose-100 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                         >
                           {t('dash.alarms.ack')}
                         </button>
@@ -379,7 +427,7 @@ export default function Dashboard({ onNavigate }: { onNavigate?: (v: DashboardNa
           return (
             <div key={ch.id} className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
               <button
-                onClick={() => onNavigate?.('devices')}
+                onClick={() => openDeviceDetail(ch.id)}
                 className="w-full px-4 py-2.5 bg-slate-50 border-b border-slate-100 flex items-center gap-2 text-left hover:bg-slate-100 transition-colors"
               >
                 <span className={`w-1 h-4 rounded-full ${protocolBorderCls(ch.protocol)} border-l-2`} />
@@ -403,17 +451,18 @@ export default function Dashboard({ onNavigate }: { onNavigate?: (v: DashboardNa
                   {chTags.map((tag) => {
                     const live = liveValues[tag.id];
                     const isBad = live?.quality === 'Bad';
+                    const isUncertain = live?.quality === 'Uncertain';
                     const suffix = tag.name.includes('.') ? tag.name.split('.').slice(1).join('.') : tag.name;
                     return (
                       <button
                         key={tag.id}
                         onClick={() => onNavigate?.('diagnostics')}
-                        className={`text-left p-2.5 rounded-lg border flex flex-col ${isBad ? 'border-rose-200 bg-rose-50/60' : 'border-slate-100 bg-slate-50'} ${!ch.enabled ? 'opacity-50' : ''} hover:border-indigo-200 transition-colors`}
+                        className={`text-left p-2.5 rounded-lg border flex flex-col ${isBad ? 'border-rose-200 bg-rose-50/60' : isUncertain ? 'border-amber-200 bg-amber-50/40' : 'border-slate-100 bg-slate-50'} ${!ch.enabled ? 'opacity-50' : ''} hover:border-indigo-200 transition-colors`}
                         title={tag.description || tag.name}
                       >
                         <div className="flex items-center justify-between gap-1">
                           <span className="text-xs font-semibold text-slate-600 truncate">{suffix}</span>
-                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${live ? (isBad ? 'bg-rose-500' : 'bg-emerald-500') : 'bg-slate-300'}`}
+                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${live ? (isBad ? 'bg-rose-500' : isUncertain ? 'bg-amber-400' : 'bg-emerald-500') : 'bg-slate-300'}`}
                             title={live ? live.quality : t('dash.grid.waitLive')}
                           />
                         </div>
@@ -571,7 +620,7 @@ function TrendPanel({
       </div>
 
       {pickerOpen && (
-        <div className="px-5 py-3 border-b border-slate-100 bg-indigo-50/40 animate-in fade-in slide-in-from-top-1">
+        <div className="px-5 py-3 border-b border-slate-100 bg-indigo-50/40 transition-colors">
           <div className="text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-2">
             {t('dash.trend.pickTitle', { n: MAX_PIN })}
           </div>
@@ -618,14 +667,15 @@ function TrendPanel({
             const vals = series[id] ?? [];
             const live = liveValues[id];
             const isBad = live?.quality === 'Bad';
+            const isUncertain = live?.quality === 'Uncertain';
             return (
               <button
                 key={id}
-                onClick={() => onNavigate?.('historian')}
+                onClick={() => { window.location.hash = `/historian?tags=${encodeURIComponent(tag.id)}`; }}
                 className="w-full flex items-center gap-3 px-3 py-2 rounded-lg border border-slate-100 bg-slate-50 hover:border-indigo-200 transition-colors"
                 title={vals.length > 0 ? `${tag.name} · ${Math.min(...vals).toFixed(2)} ~ ${Math.max(...vals).toFixed(2)} ${tag.unit ?? ''}` : tag.name}
               >
-                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${live ? (isBad ? 'bg-rose-500' : 'bg-emerald-500') : 'bg-slate-300'}`} />
+                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${live ? (isBad ? 'bg-rose-500' : isUncertain ? 'bg-amber-400' : 'bg-emerald-500') : 'bg-slate-300'}`} />
                 <div className="w-36 md:w-44 min-w-0 text-left shrink-0">
                   <div className="text-xs font-bold text-slate-700 truncate">{tag.name}</div>
                   <div className="text-[10px] text-slate-400 truncate">{chName.get(tag.channelId) ?? tag.channelId}</div>

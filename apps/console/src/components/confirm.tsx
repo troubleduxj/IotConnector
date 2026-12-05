@@ -64,6 +64,18 @@ export function DialogHost(): React.JSX.Element {
     return () => window.removeEventListener(EVT, handler);
   }, []);
 
+  useEffect(() => {
+    if (!pending) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        pending.resolve(pending.kind === 'prompt' ? null : false);
+        setPending(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pending]);
+
   if (!pending) return <></>;
 
   const done = (v: boolean | string | null): void => {
@@ -72,13 +84,14 @@ export function DialogHost(): React.JSX.Element {
   };
 
   const isPrompt = pending.kind === 'prompt';
+  const cancelValue: boolean | null = isPrompt ? null : false;
   const danger = pending.confirm?.danger;
   const confirmLabel = (isPrompt ? pending.prompt?.confirmText : pending.confirm?.confirmText) ?? t('common.ok');
   const cancelLabel = pending.confirm?.cancelText ?? t('common.cancel');
 
   return (
-    <div className="fixed inset-0 z-[70] bg-slate-900/30 backdrop-blur-[2px] flex items-center justify-center" onClick={() => done(false)}>
-      <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-sm overflow-hidden" onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 z-[70] bg-slate-900/40 dark:bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => done(cancelValue)}>
+      <div className="bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-700 w-full max-w-sm overflow-hidden" onClick={(e) => e.stopPropagation()}>
         <div className="px-5 pt-5 pb-3 flex items-start gap-3">
           {danger ? (
             <AlertTriangle className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
@@ -86,9 +99,9 @@ export function DialogHost(): React.JSX.Element {
             <HelpCircle className="w-5 h-5 text-indigo-500 shrink-0 mt-0.5" />
           )}
           <div className="min-w-0">
-            <div className="text-sm font-bold text-slate-800">{isPrompt ? pending.prompt?.title : pending.confirm?.title}</div>
+            <div className="text-sm font-bold text-slate-800 dark:text-slate-100">{isPrompt ? pending.prompt?.title : pending.confirm?.title}</div>
             {pending.confirm?.message && (
-              <div className="text-xs text-slate-500 mt-1.5 whitespace-pre-line leading-relaxed">{pending.confirm.message}</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 whitespace-pre-line leading-relaxed">{pending.confirm.message}</div>
             )}
           </div>
         </div>
@@ -103,12 +116,12 @@ export function DialogHost(): React.JSX.Element {
                 if (e.key === 'Enter') done(input.trim() || null);
                 if (e.key === 'Escape') done(null);
               }}
-              className="w-full px-3 py-2 border border-slate-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+              className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
             />
           </div>
         )}
-        <div className="px-5 py-3 bg-slate-50 flex justify-end gap-2">
-          <button onClick={() => done(false)} className="px-3.5 py-1.5 text-xs font-bold text-slate-600 bg-white border border-slate-300 rounded-md hover:bg-slate-100">
+        <div className="px-5 py-3 bg-slate-50 dark:bg-slate-800/60 flex justify-end gap-2">
+          <button onClick={() => done(cancelValue)} className="px-3.5 py-1.5 text-xs font-bold text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-700">
             {cancelLabel}
           </button>
           <button

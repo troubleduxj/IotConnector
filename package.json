@@ -12,6 +12,7 @@
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
     "e2e": "playwright test",
+    "e2e:local": "node scripts/e2e-local.mjs",
     "e2e:docker": "node scripts/e2e-docker.mjs",
     "ci:local": "node scripts/ci-local.mjs",
     "hooks:install": "git config core.hooksPath .githooks",

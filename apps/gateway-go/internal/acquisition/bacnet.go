@@ -70,7 +70,11 @@ func (d *bacnetDriver) Start(parent context.Context) error {
 	d.cancel = cancel
 	d.done = make(chan struct{})
 	d.mu.Unlock()
-	go d.loop(ctx)
+	go func() {
+		defer close(d.done)
+		runPollLoop(ctx, d.channel, 200*time.Millisecond, d.tags, d.Read, d.publish, d.setStatus)
+		d.setStatus(ChannelStatus{ID: d.channel.ID, State: "disabled", Detail: "stopped"})
+	}()
 	return nil
 }
 func (d *bacnetDriver) Stop(ctx context.Context) error {
@@ -107,6 +111,7 @@ func (d *bacnetDriver) Read(ctx context.Context, tags []Tag) ([]Sample, error) {
 	for _, tag := range tags {
 		v, ok := values[tag.ID]
 		if !ok {
+			result = append(result, Sample{TagID: tag.ID, Quality: QualityBad, SampledAt: now, ReceivedAt: now})
 			continue
 		}
 		result = append(result, Sample{TagID: tag.ID, Value: v, Quality: QualityGood, SampledAt: now, ReceivedAt: now})
@@ -162,9 +167,9 @@ func (d *bacnetDriver) Discover(ctx context.Context) ([]BACnetDevice, error) {
 	}
 	conn := d.conn
 	d.mu.Unlock()
-	target := &net.UDPAddr{IP: net.ParseIP(d.channel.Host), Port: d.channel.Port}
-	if target.IP == nil {
-		return nil, fmt.Errorf("invalid BACnet host %q", d.channel.Host)
+	target, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(d.channel.Host, strconv.Itoa(d.channel.Port)))
+	if err != nil {
+		return nil, fmt.Errorf("invalid BACnet host %q: %w", d.channel.Host, err)
 	}
 	// BVLC + NPDU + Unconfirmed Who-Is. No device range is supplied.
 	packet := []byte{0x81, 0x0a, 0x00, 0x08, 0x01, 0x00, 0x10, 0x08}
@@ -340,35 +345,6 @@ func decodeBACnetCOVNotification(packet []byte) (BACnetCOVNotification, bool) {
 	result.ObjectType, result.ObjectInstance = decodeObjectID(packet[off : off+4])
 	return result, true
 }
-func (d *bacnetDriver) loop(ctx context.Context) {
-	defer close(d.done)
-	interval := time.Duration(d.channel.PollIntervalMs) * time.Millisecond
-	if interval < 200*time.Millisecond {
-		interval = 200 * time.Millisecond
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	d.setStatus(ChannelStatus{ID: d.channel.ID, State: "connecting"})
-	for {
-		started := time.Now()
-		samples, err := d.Read(ctx, d.tags)
-		if err != nil {
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "offline", Detail: err.Error()})
-		} else {
-			for _, s := range samples {
-				d.publish(s)
-			}
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "online", Detail: fmt.Sprintf("OK %dms", time.Since(started).Milliseconds())})
-		}
-		select {
-		case <-ctx.Done():
-			d.setStatus(ChannelStatus{ID: d.channel.ID, State: "disabled", Detail: "stopped"})
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
 func (d *bacnetDriver) bindings() ([]bacnetBinding, error) {
 	out := make([]bacnetBinding, 0, len(d.tags))
 	for _, t := range d.tags {
@@ -452,9 +428,9 @@ func (d *bacnetDriver) roundTrip(ctx context.Context, apdu []byte) ([]byte, erro
 	}
 	conn := d.conn
 	d.mu.Unlock()
-	target := &net.UDPAddr{IP: net.ParseIP(d.channel.Host), Port: d.channel.Port}
-	if target.IP == nil {
-		return nil, fmt.Errorf("invalid BACnet host %q", d.channel.Host)
+	target, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(d.channel.Host, strconv.Itoa(d.channel.Port)))
+	if err != nil {
+		return nil, fmt.Errorf("invalid BACnet host %q: %w", d.channel.Host, err)
 	}
 	packet := append([]byte{0x81, 0x0a, 0, 0, 1, 0}, apdu...)
 	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
@@ -590,9 +566,18 @@ func decodeBACnetApplication(b []byte) (any, int, error) {
 	}
 	tag := b[0]
 	switch tag {
-	case 0x19:
+	case 0x10: // Standard BACnet Application Boolean = false
+		return false, 1, nil
+	case 0x11: // Standard BACnet Application Boolean = true
+		return true, 1, nil
+	case 0x19: // Compact simulator boolean
 		if len(b) < 2 {
 			return nil, 0, fmt.Errorf("truncated boolean")
+		}
+		return b[1] != 0, 2, nil
+	case 0x91: // Standard BACnet Enumerated (1-byte, used by BI/BO/BV PresentValue)
+		if len(b) < 2 {
+			return nil, 0, fmt.Errorf("truncated enumerated")
 		}
 		return b[1] != 0, 2, nil
 	case 0x44:
@@ -616,6 +601,15 @@ func decodeBACnetApplication(b []byte) (any, int, error) {
 		}
 		return float64(binary.BigEndian.Uint32(b[1:5])), 5, nil
 	case 0x75:
+		if len(b) < 2 {
+			return nil, 0, fmt.Errorf("truncated string")
+		}
+		// Standard BACnet CharacterString extended length: [0x75, lenByte, encoding(0=UTF8), bytes...]
+		// Legacy simulator format: [0x75, lenHi, lenLo, bytes...]
+		extLen := int(b[1])
+		if extLen >= 1 && 2+extLen <= len(b) && b[2] == 0x00 && (len(b) == 2+extLen || b[2+extLen] == 0x4f || b[2+extLen] == 0x1f) {
+			return string(b[3 : 2+extLen]), 2 + extLen, nil
+		}
 		if len(b) < 3 {
 			return nil, 0, fmt.Errorf("truncated string")
 		}

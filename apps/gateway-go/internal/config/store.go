@@ -102,16 +102,24 @@ func (s *Store) Save(cfg Config) error { return s.SaveAs(cfg, "") }
 
 // SaveAs 与 Save 相同，并记录修改者（用户名或来源，如 "api"、"restore"）。
 func (s *Store) SaveAs(cfg Config, actor string) error {
+	var sum string
 	if s.dbEnabled() {
 		body, err := encodeBody(cfg)
 		if err != nil {
 			return err
 		}
+		sum = digest(body)
 		if err := s.insertVersion(context.Background(), body, actor); err != nil {
 			return err
 		}
 	}
-	return s.writeFile(cfg)
+	if err := s.writeFile(cfg); err != nil {
+		return err
+	}
+	if s.dbEnabled() && sum != "" {
+		s.saveMirrorDigest(context.Background(), sum)
+	}
+	return nil
 }
 
 // writeFile 原子写出 config.json。

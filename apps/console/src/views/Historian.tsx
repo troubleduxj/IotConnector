@@ -1,66 +1,43 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { 
-  LineChart as RechartsLineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, 
-  Legend, ResponsiveContainer, Area, ComposedChart, ReferenceLine
-} from 'recharts';
-import { fetchHistory, fetchGatewayTags, type GatewayTag, type HistorySeries } from '../api';
+import {
+  Calendar, RefreshCw, Layers, X, Sliders, Image, FileSpreadsheet, Clock, Sparkles, Check, Database,
+} from 'lucide-react';
+import {
+  fetchConfig, fetchHistory, fetchDatabases,
+  type DatabaseSink, type GatewayChannel, type GatewayTag, type HistorySeries,
+} from '../api';
 import { useRuntime } from '../store/runtime';
 import { toast } from '../components/Toast';
-import { confirmDialog, promptDialog } from '../components/confirm';
+import { promptDialog } from '../components/confirm';
+import { downloadBlobCsv, escapeCsvCell } from '../utils/csv';
 import { useI18n } from '../i18n';
-import {
-  Calendar, Download, Search, RefreshCw, Layers, CheckSquare, Square,
-  X, Filter, Eye, EyeOff, BarChart2, TrendingUp, Sliders, Image, FileSpreadsheet,
-  FileText, Clock, Sparkles, Activity, Check, ChevronDown, ChevronRight,
-  Maximize2, ArrowUpDown, HelpCircle, AlertTriangle, ChevronLeft
-} from 'lucide-react';
-import { Tag } from '../types';
+import { useTheme } from '../theme';
+import TagPickerSidebar from './historian/TagPickerSidebar';
+import TrendChart from './historian/TrendChart';
+import EnvelopeStatsTable from './historian/EnvelopeStatsTable';
+import type { ActiveTagMeta, CurveType, DataPoint, ScalingMode, TagStat, TimePreset } from './historian/types';
 
-// Distinct palette for multiple tag comparison
+/** 将 Date 格式化为 <input type="datetime-local"> 所需的本地时间字符串 YYYY-MM-DDTHH:mm */
+export function formatLocalDateTimeInput(date: Date): string {
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+// 规范 §2.5 图表多曲线色板（8 色）
 const TAG_COLORS = [
-  '#4f46e5', // Indigo
-  '#059669', // Emerald
-  '#d97706', // Amber
-  '#e11d48', // Rose
-  '#0891b2', // Cyan
-  '#9333ea', // Purple
-  '#ea580c', // Orange
-  '#0d9488', // Teal
+  '#4f46e5',
+  '#059669',
+  '#d97706',
+  '#e11d48',
+  '#0891b2',
+  '#9333ea',
+  '#ea580c',
+  '#0d9488',
 ];
 
-type TimePreset = '15m' | '1h' | '6h' | '24h' | '7d' | '30d' | 'custom';
-type ScalingMode = 'raw' | 'normalized' | 'dual';
-type CurveType = 'monotone' | 'linear' | 'step';
-
-interface DataPoint {
-  timestamp: string;
-  epoch: number;
-  [key: string]: number | string;
-}
-
-interface TagStat {
-  tagId: string;
-  name: string;
-  unit: string;
-  color: string;
-  min: number;
-  max: number;
-  avg: number;
-  current: number;
-  stdDev: number;
-  count: number;
-  quality: 'Good' | 'Uncertain' | 'Bad' | 'NoData';
-  /** #5 数据超出工程量程时记录量程文本（如 "[0, 100]"） */
-  outOfRange?: string;
-  /** Bool 位号（val 已编码 0/1，展示层解码 false/true） */
-  isBool?: boolean;
-}
-
-/** #5 自定义位号组合预设（localStorage 持久化，最多保留 8 个） */
 interface HistPreset { name: string; tagIds: string[] }
 const PRESETS_KEY = 'fb_historian_presets';
 
-/** 时间窗预设 → 毫秒跨度 */
 function presetSpanMs(preset: TimePreset, customStart: string, customEnd: string): { start: number; end: number } {
   const end = Date.now();
   if (preset === 'custom') {
@@ -75,60 +52,102 @@ function presetSpanMs(preset: TimePreset, customStart: string, customEnd: string
 
 export default function Historian() {
   const { t } = useI18n();
-  // Tag Selection & Search
-  const [selectedTagIds, setSelectedTagIds] = useState<string[]>(['1', '2', '5']); // Default: pH, Temp, Speed
+  const { isDark } = useTheme();
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const initializedTagsRef = useRef(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedChannelFilter, setSelectedChannelFilter] = useState('All');
   const [tagVisibility, setTagVisibility] = useState<Record<string, boolean>>({});
 
-  // Time Range States
   const [timePreset, setTimePreset] = useState<TimePreset>('1h');
   const [customStartDate, setCustomStartDate] = useState(() => {
     const d = new Date();
     d.setHours(d.getHours() - 1);
-    return d.toISOString().slice(0, 16);
+    return formatLocalDateTimeInput(d);
   });
-  const [customEndDate, setCustomEndDate] = useState(() => {
-    return new Date().toISOString().slice(0, 16);
-  });
+  const [customEndDate, setCustomEndDate] = useState(() => formatLocalDateTimeInput(new Date()));
   const [samplingInterval, setSamplingInterval] = useState<'1s' | '5s' | '1m' | '5m'>('1m');
   const [isAutoRefresh, setIsAutoRefresh] = useState(false);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
 
-  // Visualization Modes
   const [scalingMode, setScalingMode] = useState<ScalingMode>('raw');
   const [curveType, setCurveType] = useState<CurveType>('monotone');
   const [showAreaGradient, setShowAreaGradient] = useState(true);
   const [showGrid, setShowGrid] = useState(true);
-  const [showDataPoints, setShowDataPoints] = useState(false);
-
-  // Export State
   const [isExporting, setIsExporting] = useState(false);
   const chartContainerRef = useRef<HTMLDivElement>(null);
 
-  // ===== 真实位号列表（网关 /api/tags，单一数据源）=====
+  const [gatewayChannels, setGatewayChannels] = useState<GatewayChannel[]>([]);
   const [gatewayTags, setGatewayTags] = useState<GatewayTag[]>([]);
+  const [readableSinks, setReadableSinks] = useState<DatabaseSink[]>([]);
+  const [selectedSinkId, setSelectedSinkId] = useState<string>('');
+  const [activeSourceId, setActiveSourceId] = useState<string>('');
+  const channelNameById = useMemo(
+    () => new Map(gatewayChannels.map((c) => [c.id, c.name])),
+    [gatewayChannels],
+  );
+  const chLabel = (id: string): string => channelNameById.get(id) ?? id;
+
+  const parseHashTags = (): string[] => {
+    const qIndex = window.location.hash.indexOf('?');
+    if (qIndex < 0) return [];
+    const params = new URLSearchParams(window.location.hash.slice(qIndex + 1));
+    const raw = params.get('tags');
+    if (!raw) return [];
+    return raw.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 8);
+  };
+
   useEffect(() => {
-    fetchGatewayTags().then(setGatewayTags).catch(() => setGatewayTags([]));
+    fetchConfig()
+      .then((cfg) => {
+        const list = cfg.tags ?? [];
+        setGatewayChannels(cfg.channels ?? []);
+        setGatewayTags(list);
+        if (!initializedTagsRef.current && list.length > 0) {
+          initializedTagsRef.current = true;
+          const deepLinked = parseHashTags().filter((id) => list.some((tg) => tg.id === id));
+          if (deepLinked.length > 0) {
+            setSelectedTagIds(deepLinked);
+            return;
+          }
+          const numeric = list.filter((tg) => tg.dataType !== 'Bool' && tg.dataType !== 'String');
+          const defaults = (numeric.length > 0 ? numeric : list).slice(0, 3).map((tg) => tg.id);
+          setSelectedTagIds((prev) => (prev.length > 0 ? prev : defaults));
+        }
+      })
+      .catch(() => setGatewayTags([]));
+    fetchDatabases()
+      .then((res) => {
+        setReadableSinks((res.sinks ?? []).filter((s) => s.enabled && s.status.capabilities.read));
+      })
+      .catch(() => undefined);
   }, []);
 
-  const channels = useMemo(() => {
-    const set = new Set(gatewayTags.map(t => t.channelId));
-    return ['All', ...Array.from(set)];
+  useEffect(() => {
+    const onHashChange = (): void => {
+      const deepLinked = parseHashTags().filter((id) => gatewayTags.some((tg) => tg.id === id));
+      if (deepLinked.length > 0) setSelectedTagIds(deepLinked);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
   }, [gatewayTags]);
 
+  const channels = useMemo(() => ['All', ...Array.from(new Set(gatewayTags.map((tg) => tg.channelId)))], [gatewayTags]);
+
   const filteredAvailableTags = useMemo(() => {
-    return gatewayTags.filter(tag => {
+    const q = searchQuery.toLowerCase();
+    return gatewayTags.filter((tag) => {
       const matchSearch =
-        tag.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        tag.channelId.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        tag.dataType.toLowerCase().includes(searchQuery.toLowerCase());
+        tag.name.toLowerCase().includes(q) ||
+        tag.channelId.toLowerCase().includes(q) ||
+        chLabel(tag.channelId).toLowerCase().includes(q) ||
+        tag.dataType.toLowerCase().includes(q);
       const matchChannel = selectedChannelFilter === 'All' || tag.channelId === selectedChannelFilter;
       return matchSearch && matchChannel;
     });
-  }, [gatewayTags, searchQuery, selectedChannelFilter]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gatewayTags, searchQuery, selectedChannelFilter, channelNameById]);
 
-  // 位号选择器分页（PRD FR-M7-01）
   const TAG_PAGE_SIZE = 8;
   const [tagPage, setTagPage] = useState(0);
   const tagTotalPages = Math.max(1, Math.ceil(filteredAvailableTags.length / TAG_PAGE_SIZE));
@@ -141,60 +160,57 @@ export default function Historian() {
     setTagPage(0);
   }, [searchQuery, selectedChannelFilter]);
 
-  // 选中位号元数据：单位直接取位号模型（不再按名字猜测），颜色按选择顺序分配
-  const activeTags = useMemo(() => {
-    return selectedTagIds
-      .map((id, index) => {
-        const tag = gatewayTags.find(t => t.id === id);
-        if (!tag) return null;
-        return {
-          id: tag.id,
-          name: tag.name,
-          channel: tag.channelId,
-          dataType: tag.dataType,
-          unit: tag.unit,
-          color: TAG_COLORS[index % TAG_COLORS.length],
-        };
-      })
-      .filter((t): t is NonNullable<typeof t> => t !== null);
-  }, [selectedTagIds, gatewayTags]);
+  const activeTags = useMemo<ActiveTagMeta[]>(
+    () =>
+      selectedTagIds
+        .map((id, index) => {
+          const tag = gatewayTags.find((tg) => tg.id === id);
+          if (!tag) return null;
+          return {
+            id: tag.id,
+            name: tag.name,
+            channel: tag.channelId,
+            dataType: tag.dataType,
+            unit: tag.unit,
+            color: TAG_COLORS[index % TAG_COLORS.length],
+          };
+        })
+        .filter((item): item is ActiveTagMeta => item !== null),
+    [selectedTagIds, gatewayTags],
+  );
 
-  // Toggle tag selection
   const handleToggleTag = (id: string) => {
-    setSelectedTagIds(prev => {
+    setSelectedTagIds((prev) => {
       if (prev.includes(id)) {
         if (prev.length === 1) {
           toast(t('hist.limit.minOne'));
           return prev;
         }
-        return prev.filter(tId => tId !== id);
-      } else {
-        if (prev.length >= 8) {
-          toast(t('hist.limit.max8'));
-          return prev;
-        }
-        return [...prev, id];
+        return prev.filter((tId) => tId !== id);
       }
+      if (prev.length >= 8) {
+        toast(t('hist.limit.max8'));
+        return prev;
+      }
+      return [...prev, id];
     });
   };
 
-  // Toggle single tag line visibility on chart
   const handleToggleVisibility = (tagId: string) => {
-    setTagVisibility(prev => ({
+    setTagVisibility((prev) => ({
       ...prev,
-      [tagId]: prev[tagId] === undefined ? false : !prev[tagId]
+      [tagId]: prev[tagId] === undefined ? false : !prev[tagId],
     }));
   };
 
-  // ===== 真实历史数据：/api/history（服务端聚合 + 降采样） =====
-  const { liveValues } = useRuntime();
+  const liveValues = useRuntime((s) => s.liveValues);
   const [historyData, setHistoryData] = useState<HistorySeries[] | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
 
   const samplingSec = timePreset === 'custom'
     ? { '1s': 1, '5s': 5, '1m': 60, '5m': 300 }[samplingInterval]
-    : undefined; // 预设窗口由服务端按数据量自动降采样
+    : undefined;
 
   useEffect(() => {
     if (!selectedTagIds.length) return;
@@ -202,8 +218,11 @@ export default function Historian() {
     const { start, end } = presetSpanMs(timePreset, customStartDate, customEndDate);
     setIsLoading(true);
     setDataError(null);
-    fetchHistory(selectedTagIds, start, end, samplingSec, controller.signal)
-      .then((res) => setHistoryData(res.series))
+    fetchHistory(selectedTagIds, start, end, samplingSec, controller.signal, selectedSinkId || undefined)
+      .then((res) => {
+        setHistoryData(res.series);
+        if (res.source) setActiveSourceId(res.source);
+      })
       .catch((e) => {
         if (e.name === 'AbortError') return;
         setDataError(String(e.message ?? e));
@@ -211,35 +230,32 @@ export default function Historian() {
       })
       .finally(() => setIsLoading(false));
     return () => controller.abort();
-  }, [selectedTagIds, timePreset, customStartDate, customEndDate, samplingSec, refreshTrigger]);
+  }, [selectedTagIds, timePreset, customStartDate, customEndDate, samplingSec, refreshTrigger, selectedSinkId]);
 
-  // Auto-refresh interval
   useEffect(() => {
     if (!isAutoRefresh) return;
-    const interval = setInterval(() => {
-      setRefreshTrigger(prev => prev + 1);
-    }, 5000);
+    const interval = setInterval(() => setRefreshTrigger((prev) => prev + 1), 5000);
     return () => clearInterval(interval);
   }, [isAutoRefresh]);
 
-  const windowSpanH = (presetSpanMs(timePreset, customStartDate, customEndDate).end -
-    presetSpanMs(timePreset, customStartDate, customEndDate).start) / 3600e3;
+  const windowSpanH =
+    (presetSpanMs(timePreset, customStartDate, customEndDate).end -
+      presetSpanMs(timePreset, customStartDate, customEndDate).start) /
+    3600e3;
 
-  // 服务端聚合结果 → 图表行（按桶时间对齐各位号；归一化基于工程量程或窗口极值）
   const chartData = useMemo<DataPoint[]>(() => {
     if (!historyData) return [];
-    const bucketFmt: Intl.DateTimeFormatOptions = windowSpanH >= 6
-      ? { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }
-      : { hour: '2-digit', minute: '2-digit', second: '2-digit' };
+    const bucketFmt: Intl.DateTimeFormatOptions =
+      windowSpanH >= 6
+        ? { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }
+        : { hour: '2-digit', minute: '2-digit', second: '2-digit' };
     const rows = new Map<string, DataPoint>();
     for (const series of historyData) {
       if (series.error || !series.points.length) continue;
-      const min = Math.min(...series.points.map(p => p.min));
-      const max = Math.max(...series.points.map(p => p.max));
+      const min = Math.min(...series.points.map((p) => p.min));
+      const max = Math.max(...series.points.map((p) => p.max));
       const base = series.engMin != null && series.engMax != null ? series.engMin : min;
-      const range = series.engMin != null && series.engMax != null
-        ? (series.engMax - series.engMin) || 1
-        : (max - min) || 1;
+      const range = series.engMin != null && series.engMax != null ? series.engMax - series.engMin || 1 : max - min || 1;
       for (const p of series.points) {
         let row = rows.get(p.t);
         if (!row) {
@@ -247,78 +263,82 @@ export default function Historian() {
           rows.set(p.t, row);
         }
         row[series.tagId] = Number(p.avg.toFixed(4));
-        row[`${series.tagId}_norm`] = Number(
-          Math.min(100, Math.max(0, ((p.avg - base) / range) * 100)).toFixed(1)
-        );
+        row[`${series.tagId}_norm`] = Number(Math.min(100, Math.max(0, ((p.avg - base) / range) * 100)).toFixed(1));
       }
     }
     return [...rows.values()].sort((a, b) => a.epoch - b.epoch);
   }, [historyData, windowSpanH]);
 
-  // 统计包络：来自服务端聚合；Latest 取实时值（runtime store），质量为真实质量
   const tagStatistics: TagStat[] = useMemo(() => {
     if (!historyData) return [];
-    return activeTags.flatMap(tag => {
-      const series = historyData.find(s => s.tagId === tag.id);
+    return activeTags.flatMap((tag) => {
+      const series = historyData.find((s) => s.tagId === tag.id);
       if (!series || series.error || !series.stats) return [];
       const st = series.stats;
       const latest = liveValues[tag.id];
-      const current = typeof latest?.value === 'number'
-        ? latest.value
-        : series.points[series.points.length - 1]?.avg ?? 0;
-      // #5 数据窗口极值超出工程量程时提示（量程可缺省）
-      const meta = gatewayTags.find(t => t.id === tag.id);
+      const hasHistory = (st.count ?? 0) > 0 && st.min != null && st.max != null;
+      const latestNumeric =
+        typeof latest?.value === 'number'
+          ? latest.value
+          : typeof latest?.value === 'boolean'
+            ? latest.value
+              ? 1
+              : 0
+            : undefined;
+      const hasCurrent = latestNumeric !== undefined || series.points.length > 0;
+      const current = latestNumeric ?? series.points[series.points.length - 1]?.avg ?? 0;
+      const meta = gatewayTags.find((tg) => tg.id === tag.id);
       let outOfRange: string | undefined;
-      if (meta?.engMin != null && meta?.engMax != null && (st.count ?? 0) > 0 && (st.min != null && st.max != null)) {
-        if (st.min < meta.engMin || st.max > meta.engMax) outOfRange = `[${meta.engMin}, ${meta.engMax}]`;
+      if (meta?.engMin != null && meta?.engMax != null && hasHistory) {
+        if (st.min! < meta.engMin || st.max! > meta.engMax) outOfRange = `[${meta.engMin}, ${meta.engMax}]`;
       }
-      return [{
-        tagId: tag.id,
-        name: series.name ?? tag.name,
-        unit: series.unit ?? tag.unit,
-        isBool: (series.dataType ?? tag.dataType) === 'Bool',
-        color: tag.color,
-        min: Number((st.min ?? 0).toFixed(2)),
-        max: Number((st.max ?? 0).toFixed(2)),
-        avg: Number((st.avg ?? 0).toFixed(2)),
-        current: Number(Number(current).toFixed(2)),
-        stdDev: Number((st.stdDev ?? 0).toFixed(2)),
-        count: st.count,
-        quality: latest?.quality ?? (st.count > 0 ? 'Good' : 'NoData'),
-        outOfRange,
-      }];
+      return [
+        {
+          tagId: tag.id,
+          name: series.name ?? tag.name,
+          unit: series.unit ?? tag.unit,
+          isBool: (series.dataType ?? tag.dataType) === 'Bool',
+          color: tag.color,
+          min: hasHistory ? Number((st.min ?? 0).toFixed(2)) : NaN,
+          max: hasHistory ? Number((st.max ?? 0).toFixed(2)) : NaN,
+          avg: hasHistory && st.avg != null ? Number(st.avg.toFixed(2)) : NaN,
+          current: hasCurrent ? Number(Number(current).toFixed(2)) : NaN,
+          stdDev: hasHistory && st.stdDev != null ? Number(st.stdDev.toFixed(2)) : NaN,
+          count: st.count,
+          quality: latest?.quality ?? (hasHistory ? 'Good' : 'NoData'),
+          outOfRange,
+        },
+      ];
     });
   }, [activeTags, historyData, liveValues, gatewayTags]);
 
-  // #5 量程外位号汇总（图表上方黄条）
-  const outOfRangeTags = useMemo(
-    () => tagStatistics.filter(s => s.outOfRange),
-    [tagStatistics],
-  );
+  const outOfRangeTags = useMemo(() => tagStatistics.filter((s) => s.outOfRange), [tagStatistics]);
+  const quickChannels = useMemo(() => channels.filter((c) => c !== 'All').slice(0, 2), [channels]);
 
-  // Quick Preset Selection presets
-  const handleSelectQuickGroup = (type: 'all' | 'reactors' | 'drives' | 'clear') => {
+  const handleSelectQuickGroup = (type: 'all' | 'clear' | `ch:${string}`) => {
     if (type === 'all') {
-      setSelectedTagIds(gatewayTags.slice(0, 6).map(t => t.id));
+      setSelectedTagIds(gatewayTags.slice(0, 6).map((tg) => tg.id));
       toast(t('hist.toast.top6'));
-    } else if (type === 'reactors') {
-      setSelectedTagIds(gatewayTags.filter(t => t.channelId.includes('s7-01')).map(t => t.id));
-      toast(t('hist.toast.reactor'));
-    } else if (type === 'drives') {
-      setSelectedTagIds(gatewayTags.filter(t => t.channelId.includes('mb-01')).map(t => t.id));
-      toast(t('hist.toast.drives'));
+    } else if (type.startsWith('ch:')) {
+      const chId = type.slice(3);
+      const ids = gatewayTags.filter((tg) => tg.channelId === chId).slice(0, 8).map((tg) => tg.id);
+      if (ids.length > 0) {
+        setSelectedTagIds(ids);
+        toast(`${chLabel(chId)} (${ids.length})`);
+      }
     } else {
       setSelectedTagIds(gatewayTags.length ? [gatewayTags[0].id] : []);
       toast(t('hist.toast.reset'));
     }
   };
 
-  // ===== #5 自定义位号组合预设 =====
   const [presets, setPresets] = useState<HistPreset[]>(() => {
     try {
       const raw = JSON.parse(localStorage.getItem(PRESETS_KEY) ?? '[]') as HistPreset[];
-      return Array.isArray(raw) ? raw.filter(p => p?.name && Array.isArray(p.tagIds)) : [];
-    } catch { return []; }
+      return Array.isArray(raw) ? raw.filter((p) => p?.name && Array.isArray(p.tagIds)) : [];
+    } catch {
+      return [];
+    }
   });
 
   const persistPresets = (next: HistPreset[]): void => {
@@ -327,100 +347,87 @@ export default function Historian() {
   };
 
   const savePreset = async (): Promise<void> => {
-    if (!selectedTagIds.length) { toast(t('hist.preset.empty')); return; }
+    if (!selectedTagIds.length) {
+      toast(t('hist.preset.empty'));
+      return;
+    }
     const input = await promptDialog({
       title: t('hist.preset.promptName'),
       defaultValue: `${t('hist.preset.defaultName')} ${presets.length + 1}`,
     });
     const trimmed = input?.trim();
     if (!trimmed) return;
-    const next = [...presets.filter(p => p.name !== trimmed), { name: trimmed, tagIds: [...selectedTagIds] }].slice(-8);
+    const next = [...presets.filter((p) => p.name !== trimmed), { name: trimmed, tagIds: [...selectedTagIds] }].slice(-8);
     persistPresets(next);
     toast(t('hist.preset.saved', { name: trimmed }));
   };
 
   const applyPreset = (p: HistPreset): void => {
-    // 过滤已删除的位号；上限 8（PRD FR-M7-01）
-    const valid = p.tagIds.filter(id => gatewayTags.some(t => t.id === id)).slice(0, 8);
-    if (!valid.length) { toast(t('hist.preset.stale', { name: p.name })); return; }
+    const valid = p.tagIds.filter((id) => gatewayTags.some((tg) => tg.id === id)).slice(0, 8);
+    if (!valid.length) {
+      toast(t('hist.preset.stale', { name: p.name }));
+      return;
+    }
     setSelectedTagIds(valid);
     toast(t('hist.preset.applied', { name: p.name }));
   };
 
   const removePreset = (name: string): void => {
-    persistPresets(presets.filter(p => p.name !== name));
+    persistPresets(presets.filter((p) => p.name !== name));
   };
 
-  // EXPORT 1: Export Chart as PNG Image
   const handleExportPNG = () => {
     setIsExporting(true);
     try {
       const container = chartContainerRef.current;
-      if (!container) return;
-
-      const svgElement = container.querySelector('svg');
+      const svgElement = container?.querySelector('svg');
       if (!svgElement) {
         toast(t('hist.export.noSvg'), false);
         setIsExporting(false);
         return;
       }
-
-      // Serialize SVG to XML string
       const serializer = new XMLSerializer();
       let svgString = serializer.serializeToString(svgElement);
-
-      // Add XML namespace if missing
-      if (!svgString.match(/^<svg[^>]+xmlns="http\:\/\/www\.w3\.org\/2000\/svg"/)) {
+      if (!svgString.match(/^<svg[^>]+xmlns="http:\/\/www\.w3\.org\/2000\/svg"/)) {
         svgString = svgString.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg"');
       }
-
       const svgBlob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
       const blobURL = URL.createObjectURL(svgBlob);
-
       const image = new window.Image();
       image.onload = () => {
         const canvas = document.createElement('canvas');
         const padding = 40;
         const headerHeight = 90;
-        const footerHeight = 70;
-        
-        canvas.width = svgElement.clientWidth * 2 + padding * 2;
+        const colWidth = 340;
+        const chartWidth = svgElement.clientWidth * 2;
+        const cols = Math.max(1, Math.floor(chartWidth / colWidth));
+        const footerRows = Math.max(1, Math.ceil(tagStatistics.length / cols));
+        const footerHeight = 46 + footerRows * 26;
+        canvas.width = chartWidth + padding * 2;
         canvas.height = svgElement.clientHeight * 2 + headerHeight + footerHeight;
-
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
 
-        // Background
-        ctx.fillStyle = '#ffffff';
+        ctx.fillStyle = isDark ? '#0f172a' : '#ffffff';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-        // Header Border & Title
-        ctx.fillStyle = '#0f172a';
+        ctx.fillStyle = isDark ? '#f8fafc' : '#0f172a';
         ctx.font = 'bold 28px sans-serif';
         ctx.fillText(t('hist.export.pngTitle'), padding, 45);
-
-        // Subtitle & Time metadata
-        ctx.fillStyle = '#64748b';
+        ctx.fillStyle = isDark ? '#94a3b8' : '#64748b';
         ctx.font = '16px sans-serif';
         const dateStr = new Date().toLocaleString();
-        const timeRangeStr = timePreset === 'custom'
-          ? `${customStartDate} ~ ${customEndDate}`
-          : t('hist.export.preset', { p: timePreset.toUpperCase() });
-        const tagNames = activeTags.map(tag => tag.name).join(', ');
+        const timeRangeStr =
+          timePreset === 'custom' ? `${customStartDate} ~ ${customEndDate}` : t('hist.export.preset', { p: timePreset.toUpperCase() });
+        const tagNames = activeTags.map((tag) => tag.name).join(', ');
         ctx.fillText(t('hist.export.meta', { range: timeRangeStr, time: dateStr, tags: tagNames }), padding, 75);
-
-        // Top separator line
-        ctx.strokeStyle = '#e2e8f0';
+        ctx.strokeStyle = isDark ? '#1e293b' : '#e2e8f0';
         ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.moveTo(padding, 88);
         ctx.lineTo(canvas.width - padding, 88);
         ctx.stroke();
+        ctx.drawImage(image, padding, headerHeight, chartWidth, svgElement.clientHeight * 2);
 
-        // Draw Chart
-        ctx.drawImage(image, padding, headerHeight, svgElement.clientWidth * 2, svgElement.clientHeight * 2);
-
-        // Footer with tag summary stats
         const footerY = headerHeight + svgElement.clientHeight * 2 + 30;
         ctx.beginPath();
         ctx.moveTo(padding, footerY - 15);
@@ -428,16 +435,20 @@ export default function Historian() {
         ctx.stroke();
 
         ctx.font = '14px monospace';
-        let xOffset = padding;
-        tagStatistics.forEach(stat => {
+        tagStatistics.forEach((stat, idx) => {
+          const col = idx % cols;
+          const row = Math.floor(idx / cols);
+          const x = padding + col * colWidth;
+          const y = footerY + row * 26;
           ctx.fillStyle = stat.color;
-          ctx.fillRect(xOffset, footerY, 12, 12);
-          ctx.fillStyle = '#334155';
-          ctx.fillText(`${stat.name}: Avg ${stat.avg}${stat.unit} (Min ${stat.min}, Max ${stat.max})`, xOffset + 18, footerY + 11);
-          xOffset += 320;
+          ctx.fillRect(x, y, 12, 12);
+          ctx.fillStyle = isDark ? '#e2e8f0' : '#334155';
+          const avgTxt = Number.isNaN(stat.avg) ? '—' : `${stat.avg}${stat.unit}`;
+          const minTxt = Number.isNaN(stat.min) ? '—' : String(stat.min);
+          const maxTxt = Number.isNaN(stat.max) ? '—' : String(stat.max);
+          ctx.fillText(`${stat.name}: Avg ${avgTxt} (Min ${minTxt}, Max ${maxTxt})`, x + 18, y + 11);
         });
 
-        // Trigger download
         const pngURL = canvas.toDataURL('image/png');
         const downloadLink = document.createElement('a');
         downloadLink.download = `Historian_Trend_${Date.now()}.png`;
@@ -446,47 +457,31 @@ export default function Historian() {
         downloadLink.click();
         document.body.removeChild(downloadLink);
         URL.revokeObjectURL(blobURL);
-
         toast(t('hist.export.pngDone'));
         setIsExporting(false);
       };
-
       image.src = blobURL;
-    } catch (err) {
-      console.error(err);
+    } catch {
       toast(t('hist.export.pngFail'), false);
       setIsExporting(false);
     }
   };
 
-  // EXPORT 2: Export Data as CSV / Excel
   const handleExportCSV = () => {
-    const headers = ['Timestamp', 'Epoch_ms', ...activeTags.map(t => `"${t.name} (${t.unit || 'value'})"`)];
-    const rows = chartData.map(row => {
-      const tagVals = activeTags.map(t => row[t.id]);
-      return [`"${row.timestamp}"`, row.epoch, ...tagVals].join(',');
-    });
-
-    const csvContent = 'data:text/csv;charset=utf-8,\uFEFF' + [headers.join(','), ...rows].join('\n');
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `Historian_Data_${Date.now()}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const headers = ['Timestamp', 'Epoch_ms', ...activeTags.map((tg) => escapeCsvCell(`${tg.name} (${tg.unit || 'value'})`))];
+    const rows = chartData.map((row) => [
+      escapeCsvCell(row.timestamp),
+      escapeCsvCell(row.epoch),
+      ...activeTags.map((tg) => escapeCsvCell(row[tg.id])),
+    ].join(','));
+    downloadBlobCsv(`Historian_Data_${Date.now()}.csv`, [headers.join(','), ...rows].join('\r\n'));
     toast(t('hist.export.csvDone', { n: chartData.length }));
   };
 
-  // EXPORT 3: Export SVG Vector
   const handleExportSVG = () => {
-    const container = chartContainerRef.current;
-    if (!container) return;
-    const svgElement = container.querySelector('svg');
+    const svgElement = chartContainerRef.current?.querySelector('svg');
     if (!svgElement) return;
-
-    const serializer = new XMLSerializer();
-    const svgString = serializer.serializeToString(svgElement);
+    const svgString = new XMLSerializer().serializeToString(svgElement);
     const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -501,38 +496,36 @@ export default function Historian() {
 
   return (
     <div className="space-y-6">
-      {/* Toast Feedback */}
-      {/* TOP CONTROL BAR: Tag Search, Time Range & Action Buttons */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5 space-y-4">
-        {/* Row 1: Time Presets & Custom Range */}
-        <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 pb-4 border-b border-slate-100">
-          {/* Time range presets */}
+      {/* TOP CONTROL BAR */}
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-4 md:p-5 space-y-4">
+        <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
           <div className="flex flex-wrap items-center gap-1.5">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 mr-2">
-              <Clock className="w-4 h-4 text-indigo-600" />
+            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 mr-2">
+              <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
               <span>{t('hist.toolbar.timeWindow')}</span>
             </div>
-            {(['15m', '1h', '6h', '24h', '7d', '30d', 'custom'] as TimePreset[]).map(preset => (
+            {(['15m', '1h', '6h', '24h', '7d', '30d', 'custom'] as TimePreset[]).map((preset) => (
               <button
                 key={preset}
+                type="button"
                 onClick={() => setTimePreset(preset)}
                 className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
                   timePreset === preset
                     ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/30'
-                    : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
+                    : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300'
                 }`}
               >
                 {preset === 'custom' ? t('hist.toolbar.customRange') : preset.toUpperCase()}
               </button>
             ))}
 
-            {/* Live Auto-Refresh Toggle */}
             <button
+              type="button"
               onClick={() => setIsAutoRefresh(!isAutoRefresh)}
-              className={`ml-2 px-3 py-1.5 rounded-lg text-xs font-bold border flex items-center gap-1.5 transition-all ${
+              className={`ml-1 px-3 py-1.5 rounded-lg text-xs font-bold border flex items-center gap-1.5 transition-all ${
                 isAutoRefresh
-                  ? 'bg-emerald-50 text-emerald-700 border-emerald-300 animate-pulse'
-                  : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border-slate-200'
+                  ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/40'
+                  : 'bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
               }`}
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isAutoRefresh ? 'animate-spin' : ''}`} />
@@ -540,64 +533,89 @@ export default function Historian() {
             </button>
           </div>
 
-          {/* Export Actions */}
-          <div className="flex items-center gap-2 self-end lg:self-auto">
+          <div className="flex items-center gap-2 flex-wrap">
+            {readableSinks.length > 0 && (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs">
+                <Database className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                <span className="text-slate-500 dark:text-slate-400 font-medium">{t('hist.sourceLabel')}</span>
+                <select
+                  aria-label={t('hist.sourceLabel')}
+                  value={selectedSinkId}
+                  onChange={(e) => setSelectedSinkId(e.target.value)}
+                  className="bg-transparent font-semibold text-slate-700 dark:text-slate-200 focus:outline-none cursor-pointer"
+                >
+                  <option value="">
+                    {activeSourceId
+                      ? `${readableSinks.find((s) => s.id === activeSourceId)?.name ?? activeSourceId} (默认)`
+                      : '默认主源'}
+                  </option>
+                  {readableSinks.map((sk) => (
+                    <option key={sk.id} value={sk.id}>
+                      {sk.name} ({sk.driver})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <button
+              type="button"
               onClick={handleExportPNG}
               disabled={isExporting}
-              className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-lg shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
+              className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-lg shadow-sm transition-all flex items-center gap-1.5 whitespace-nowrap"
             >
               <Image className="w-3.5 h-3.5" />
               <span>{isExporting ? t('hist.toolbar.generatingPng') : t('hist.toolbar.exportPng')}</span>
             </button>
-
             <button
+              type="button"
               onClick={handleExportSVG}
-              className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold rounded-lg shadow-sm transition-all flex items-center gap-1.5"
+              className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold rounded-lg shadow-sm transition-all flex items-center gap-1.5 whitespace-nowrap"
               title={t('hist.toolbar.svgTitle')}
             >
               <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
               <span>SVG</span>
             </button>
-
             <button
+              type="button"
               onClick={handleExportCSV}
-              className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold rounded-lg shadow-sm transition-all flex items-center gap-1.5"
+              className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold rounded-lg shadow-sm transition-all flex items-center gap-1.5 whitespace-nowrap"
             >
-              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
               <span>{t('hist.toolbar.exportCsv')}</span>
             </button>
           </div>
         </div>
 
-        {/* Row 2: Custom DateTime Picker (Conditional) */}
         {timePreset === 'custom' && (
-          <div className="p-3.5 bg-indigo-50/50 rounded-xl border border-indigo-100 flex flex-wrap items-center gap-4 text-xs animate-in fade-in slide-in-from-top-1">
+          <div className="p-3.5 bg-indigo-50/50 dark:bg-indigo-500/10 rounded-xl border border-indigo-100 dark:border-indigo-500/30 flex flex-wrap items-center gap-4 text-xs">
             <div className="flex items-center gap-2">
-              <Calendar className="w-4 h-4 text-indigo-600" />
-              <span className="font-bold text-slate-700">{t('hist.toolbar.startTime')}</span>
-              <input 
-                type="datetime-local" 
+              <Calendar className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+              <label htmlFor="hist-start" className="font-bold text-slate-700 dark:text-slate-200">{t('hist.toolbar.startTime')}</label>
+              <input
+                id="hist-start"
+                type="datetime-local"
                 value={customStartDate}
                 onChange={(e) => setCustomStartDate(e.target.value)}
-                className="px-2.5 py-1 bg-white border border-slate-300 rounded-md font-mono text-slate-700"
+                className="px-2.5 py-1 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-md font-mono text-slate-700 dark:text-slate-100"
               />
             </div>
             <div className="flex items-center gap-2">
-              <span className="font-bold text-slate-700">{t('hist.toolbar.endTime')}</span>
-              <input 
-                type="datetime-local" 
+              <label htmlFor="hist-end" className="font-bold text-slate-700 dark:text-slate-200">{t('hist.toolbar.endTime')}</label>
+              <input
+                id="hist-end"
+                type="datetime-local"
                 value={customEndDate}
                 onChange={(e) => setCustomEndDate(e.target.value)}
-                className="px-2.5 py-1 bg-white border border-slate-300 rounded-md font-mono text-slate-700"
+                className="px-2.5 py-1 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-md font-mono text-slate-700 dark:text-slate-100"
               />
             </div>
             <div className="flex items-center gap-2">
-              <span className="font-bold text-slate-700">{t('hist.toolbar.resample')}</span>
-              <select 
+              <label htmlFor="hist-resample" className="font-bold text-slate-700 dark:text-slate-200">{t('hist.toolbar.resample')}</label>
+              <select
+                id="hist-resample"
                 value={samplingInterval}
-                onChange={(e) => setSamplingInterval(e.target.value as any)}
-                className="px-2 py-1 bg-white border border-slate-300 rounded-md text-slate-700 font-semibold"
+                onChange={(e) => setSamplingInterval(e.target.value as '1s' | '5s' | '1m' | '5m')}
+                className="px-2 py-1 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-100 font-semibold"
               >
                 <option value="1s">{t('hist.toolbar.resample1s')}</option>
                 <option value="5s">{t('hist.toolbar.resample5s')}</option>
@@ -606,8 +624,9 @@ export default function Historian() {
               </select>
             </div>
             <button
+              type="button"
               onClick={() => {
-                setRefreshTrigger(prev => prev + 1);
+                setRefreshTrigger((prev) => prev + 1);
                 toast(t('hist.toast.rangeApplied'));
               }}
               className="px-3 py-1 bg-indigo-600 text-white font-bold rounded-md hover:bg-indigo-700"
@@ -617,76 +636,86 @@ export default function Historian() {
           </div>
         )}
 
-        {/* Row 3: Quick Tag Selection Presets & Chart Display Mode Switches */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-          {/* Quick presets */}
           <div className="flex items-center gap-2 flex-wrap text-xs">
-            <span className="font-bold text-slate-500">{t('hist.quick.title')}</span>
+            <span className="font-bold text-slate-500 dark:text-slate-400">{t('hist.quick.title')}</span>
             <button
+              type="button"
               onClick={() => handleSelectQuickGroup('all')}
-              className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-medium"
+              className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded font-medium"
             >
               {t('hist.quick.top6')}
             </button>
+            {quickChannels.map((chId) => (
+              <button
+                key={chId}
+                type="button"
+                onClick={() => handleSelectQuickGroup(`ch:${chId}`)}
+                className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded font-medium"
+                title={chId}
+              >
+                {chLabel(chId)}
+              </button>
+            ))}
             <button
-              onClick={() => handleSelectQuickGroup('reactors')}
-              className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-medium"
-            >
-              {t('hist.quick.reactor')}
-            </button>
-            <button
-              onClick={() => handleSelectQuickGroup('drives')}
-              className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-medium"
-            >
-              {t('hist.quick.drives')}
-            </button>
-            <button
+              type="button"
               onClick={() => handleSelectQuickGroup('clear')}
-              className="px-2.5 py-1 text-rose-600 hover:bg-rose-50 rounded font-medium"
+              className="px-2.5 py-1 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 rounded font-medium"
             >
               {t('hist.quick.reset')}
             </button>
-            {/* #5 自定义组合：保存当前 + 已存预设（点击应用 / × 删除） */}
-            <span className="w-px h-4 bg-slate-200 mx-0.5" />
+            <span className="w-px h-4 bg-slate-200 dark:bg-slate-700 mx-0.5" />
             <button
-              onClick={savePreset}
-              className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded font-medium flex items-center gap-1"
+              type="button"
+              onClick={() => void savePreset()}
+              className="px-2.5 py-1 bg-indigo-50 dark:bg-indigo-500/15 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 text-indigo-700 dark:text-indigo-300 rounded font-medium flex items-center gap-1"
               title={t('hist.preset.saveTitle')}
             >
               <Check className="w-3 h-3" /> {t('hist.preset.saveBtn')}
             </button>
-            {presets.map(p => (
+            {presets.map((p) => (
               <span
                 key={p.name}
-                className="inline-flex items-center bg-white border border-indigo-200 text-indigo-700 rounded overflow-hidden"
+                className="inline-flex items-center bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-500/40 text-indigo-700 dark:text-indigo-300 rounded overflow-hidden"
               >
-                <button onClick={() => applyPreset(p)} className="px-2 py-1 hover:bg-indigo-50 font-medium max-w-[140px] truncate" title={t('hist.preset.applyTitle', { n: p.tagIds.length })}>
+                <button
+                  type="button"
+                  onClick={() => applyPreset(p)}
+                  className="px-2 py-1 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 font-medium max-w-[140px] truncate"
+                  title={t('hist.preset.applyTitle', { n: p.tagIds.length })}
+                >
                   {p.name}
                 </button>
-                <button onClick={() => removePreset(p.name)} className="px-1 py-1.5 hover:bg-indigo-100 text-indigo-400" title={t('hist.preset.remove')}>
+                <button
+                  type="button"
+                  onClick={() => removePreset(p.name)}
+                  className="px-1 py-1.5 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 text-indigo-400"
+                  title={t('hist.preset.remove')}
+                  aria-label={`${t('hist.preset.remove')} ${p.name}`}
+                >
                   <X className="w-3 h-3" />
                 </button>
               </span>
             ))}
           </div>
 
-          {/* Chart Display Controls */}
           <div className="flex items-center gap-2 text-xs flex-wrap">
-            {/* Scaling Mode */}
-            <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200">
+            <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-0.5 rounded-lg border border-slate-200 dark:border-slate-700">
               <button
+                type="button"
                 onClick={() => setScalingMode('raw')}
                 className={`px-2.5 py-1 rounded font-bold transition-all ${
-                  scalingMode === 'raw' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                  scalingMode === 'raw' ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs' : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
                 title={t('hist.scaling.rawTitle')}
               >
                 {t('hist.scaling.raw')}
               </button>
               <button
+                type="button"
                 onClick={() => setScalingMode('normalized')}
                 className={`px-2.5 py-1 rounded font-bold transition-all ${
-                  scalingMode === 'normalized' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500 hover:text-slate-800'
+                  scalingMode === 'normalized' ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs' : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
                 title={t('hist.scaling.normTitle')}
               >
@@ -694,11 +723,11 @@ export default function Historian() {
               </button>
             </div>
 
-            {/* Curve Style */}
             <select
+              aria-label="Curve style"
               value={curveType}
               onChange={(e) => setCurveType(e.target.value as CurveType)}
-              className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-slate-700 font-semibold focus:outline-none"
+              className="px-2.5 py-1 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 font-semibold focus:outline-none"
             >
               <option value="monotone">{t('hist.curve.spline')}</option>
               <option value="linear">{t('hist.curve.linear')}</option>
@@ -706,20 +735,28 @@ export default function Historian() {
             </select>
 
             <button
+              type="button"
               onClick={() => setShowAreaGradient(!showAreaGradient)}
               className={`p-1.5 rounded-lg border transition-all ${
-                showAreaGradient ? 'bg-indigo-50 border-indigo-200 text-indigo-600' : 'bg-slate-50 border-slate-200 text-slate-400'
+                showAreaGradient
+                  ? 'bg-indigo-50 dark:bg-indigo-500/15 border-indigo-200 dark:border-indigo-500/40 text-indigo-600 dark:text-indigo-400'
+                  : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
               }`}
               title={t('hist.display.areaGradient')}
+              aria-label={t('hist.display.areaGradient')}
             >
               <Layers className="w-3.5 h-3.5" />
             </button>
             <button
+              type="button"
               onClick={() => setShowGrid(!showGrid)}
               className={`p-1.5 rounded-lg border transition-all ${
-                showGrid ? 'bg-indigo-50 border-indigo-200 text-indigo-600' : 'bg-slate-50 border-slate-200 text-slate-400'
+                showGrid
+                  ? 'bg-indigo-50 dark:bg-indigo-500/15 border-indigo-200 dark:border-indigo-500/40 text-indigo-600 dark:text-indigo-400'
+                  : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
               }`}
               title={t('hist.display.grid')}
+              aria-label={t('hist.display.grid')}
             >
               <Sliders className="w-3.5 h-3.5" />
             </button>
@@ -727,428 +764,55 @@ export default function Historian() {
         </div>
       </div>
 
-      {/* MAIN CONTENT: SPLIT GRID - TAG BROWSER (LEFT) & MULTI-LINE TREND CHART (RIGHT) */}
+      {/* MAIN CONTENT */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        
-        {/* LEFT COLUMN: TAG SEARCH & SELECTOR (3 cols) */}
-        <div className="lg:col-span-4 bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col overflow-hidden">
-          <div className="p-4 border-b border-slate-100 bg-slate-50/70">
-            <div className="flex items-center justify-between mb-2.5">
-              <div className="flex items-center gap-1.5 font-bold text-slate-800 text-sm">
-                <Search className="w-4 h-4 text-indigo-600" />
-                <span>{t('hist.selector.title', { sel: selectedTagIds.length, total: gatewayTags.length })}</span>
-              </div>
-              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700">
-                {t('hist.selector.max8')}
-              </span>
-            </div>
+        <TagPickerSidebar
+          totalTags={gatewayTags.length}
+          selectedTagIds={selectedTagIds}
+          activeTags={activeTags}
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
+          channels={channels}
+          selectedChannelFilter={selectedChannelFilter}
+          onChannelFilterChange={setSelectedChannelFilter}
+          chLabel={chLabel}
+          filteredCount={filteredAvailableTags.length}
+          pagedTags={pagedTags}
+          liveValues={liveValues}
+          tagVisibility={tagVisibility}
+          onToggleTag={handleToggleTag}
+          onToggleVisibility={handleToggleVisibility}
+          page={safeTagPage}
+          totalPages={tagTotalPages}
+          onPageChange={setTagPage}
+        />
 
-            {/* Search Input */}
-            <div className="relative mb-2.5">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
-              <input
-                type="text"
-                placeholder={t('hist.selector.placeholder')}
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-8 pr-7 py-1.5 border border-slate-300 rounded-lg text-xs bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
-              />
-              {searchQuery && (
-                <button 
-                  onClick={() => setSearchQuery('')} 
-                  className="absolute right-2 top-2 text-slate-400 hover:text-slate-600"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-
-            {/* Channel filter chips */}
-            <div className="flex items-center gap-1 overflow-x-auto pb-1 text-[10px] scrollbar-none">
-              {channels.map(channel => (
-                <button
-                  key={channel}
-                  onClick={() => setSelectedChannelFilter(channel)}
-                  className={`px-2 py-0.5 rounded whitespace-nowrap font-medium transition-colors ${
-                    selectedChannelFilter === channel
-                      ? 'bg-slate-800 text-white'
-                      : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
-                  }`}
-                >
-                  {channel === 'All' ? t('hist.selector.allChannels') : channel.split('_')[0]}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Tags List */}
-          <div className="flex-1 overflow-y-auto divide-y divide-slate-100 max-h-[460px]">
-            {filteredAvailableTags.length === 0 ? (
-              <div className="p-8 text-center text-slate-400 text-xs">
-                {t('hist.selector.noMatch')}
-              </div>
-            ) : (
-              pagedTags.map(tag => {
-                const isSelected = selectedTagIds.includes(tag.id);
-                const tagColor = activeTags.find(t => t.id === tag.id)?.color;
-                const isVisible = tagVisibility[tag.id] !== false;
-
-                return (
-                  <div
-                    key={tag.id}
-                    className={`p-3 flex items-center justify-between gap-3 transition-colors ${
-                      isSelected ? 'bg-indigo-50/30' : 'hover:bg-slate-50'
-                    }`}
-                  >
-                    <div 
-                      onClick={() => handleToggleTag(tag.id)}
-                      className="flex items-center gap-2.5 flex-1 min-w-0 cursor-pointer"
-                    >
-                      <div className="shrink-0 text-slate-400">
-                        {isSelected ? (
-                          <div 
-                            className="w-4 h-4 rounded flex items-center justify-center text-white"
-                            style={{ backgroundColor: tagColor }}
-                          >
-                            <Check className="w-3 h-3 stroke-[3]" />
-                          </div>
-                        ) : (
-                          <Square className="w-4 h-4 text-slate-300 hover:text-slate-400" />
-                        )}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-bold text-xs text-slate-800 truncate">{tag.name}</span>
-                          {liveValues[tag.id] !== undefined && (
-                            <span className="text-[10px] font-mono text-indigo-600 font-semibold">
-                              ({typeof liveValues[tag.id].value === 'number' ? (liveValues[tag.id].value as number).toFixed(2) : String(liveValues[tag.id].value)})
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[10px] text-slate-400 truncate">
-                          {tag.channelId} · {tag.dataType}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Visibility eye toggle */}
-                    {isSelected && (
-                      <button
-                        onClick={() => handleToggleVisibility(tag.id)}
-                        className="p-1 text-slate-400 hover:text-indigo-600 rounded transition-colors shrink-0"
-                        title={isVisible ? t('hist.selector.hide') : t('hist.selector.show')}
-                      >
-                        {isVisible ? <Eye className="w-3.5 h-3.5 text-indigo-600" /> : <EyeOff className="w-3.5 h-3.5 text-slate-300" />}
-                      </button>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
-
-          {/* 分页控件 */}
-          <div className="px-3 py-2 border-t border-slate-100 bg-white flex items-center justify-between text-[11px]">
-            <span className="font-mono text-slate-400">
-              {t('hist.pagination', { n: filteredAvailableTags.length, page: safeTagPage + 1, total: tagTotalPages })}
-            </span>
-            <div className="flex items-center gap-1">
-              <button
-                onClick={() => setTagPage(safeTagPage - 1)}
-                disabled={safeTagPage === 0}
-                className="p-1 border border-slate-200 rounded hover:bg-slate-50 disabled:opacity-40"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-              </button>
-              <button
-                onClick={() => setTagPage(safeTagPage + 1)}
-                disabled={safeTagPage >= tagTotalPages - 1}
-                className="p-1 border border-slate-200 rounded hover:bg-slate-50 disabled:opacity-40"
-              >
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-
-          {/* Active tags badges summary */}
-          <div className="p-3 border-t border-slate-100 bg-slate-50 flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
-            {activeTags.map(tag => (
-              <span
-                key={tag.id}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold text-white shadow-xs"
-                style={{ backgroundColor: tag.color }}
-              >
-                <span className="truncate max-w-[120px]">{tag.name}</span>
-                <button
-                  onClick={() => handleToggleTag(tag.id)}
-                  className="hover:opacity-80"
-                  title={t('hist.badge.remove')}
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </span>
-            ))}
-          </div>
-        </div>
-
-        {/* RIGHT COLUMN: MULTI-TAG HISTORICAL CHART (8 cols) */}
-        <div className="lg:col-span-8 bg-white rounded-xl border border-slate-200 shadow-sm p-5 flex flex-col">
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <h3 className="font-bold text-slate-800 text-sm flex items-center gap-2">
-                <TrendingUp className="w-4 h-4 text-indigo-600" />
-                {t('hist.chart.title')}
-              </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                {scalingMode === 'normalized' 
-                  ? t('hist.chart.normDesc')
-                  : t('hist.chart.rawDesc')}
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2 text-xs font-mono bg-slate-50 px-2.5 py-1 rounded border border-slate-200 text-slate-600">
-              {isLoading ? (
-                <span className="flex items-center gap-1.5 text-indigo-600">
-                  <RefreshCw className="w-3 h-3 animate-spin" /> {t('hist.chart.querying')}
-                </span>
-              ) : (
-                <span>{t('hist.chart.points', { n: chartData.length })}</span>
-              )}
-            </div>
-          </div>
-
-          {dataError && (
-            <div className="mb-3 px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center gap-2">
-              <AlertTriangle className="w-3.5 h-3.5" />
-              <span>{t('hist.queryFailed', { error: dataError })}</span>
-            </div>
-          )}
-          {!isLoading && !dataError && historyData && chartData.length === 0 && (
-            <div className="mb-3 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-500">
-              {t('hist.noData')}
-            </div>
-          )}
-          {/* #5 量程外数据提示 */}
-          {outOfRangeTags.length > 0 && (
-            <div className="mb-3 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-center gap-2">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-              <span>
-                {t('hist.range.warning', { n: outOfRangeTags.length })}{' '}
-                {outOfRangeTags.map(s => `${s.name} ${s.outOfRange}`).join('、')}
-              </span>
-            </div>
-          )}
-
-          {/* Recharts Container */}
-          <div ref={chartContainerRef} className="h-[380px] w-full relative">
-            <ResponsiveContainer width="100%" height="100%">
-              <ComposedChart data={chartData} margin={{ top: 10, right: 25, bottom: 10, left: 10 }}>
-                {/* SVG Gradients for Area Fills */}
-                <defs>
-                  {activeTags.map(tag => (
-                    <linearGradient key={`grad_${tag.id}`} id={`grad_${tag.id}`} x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor={tag.color} stopOpacity={0.25} />
-                      <stop offset="95%" stopColor={tag.color} stopOpacity={0.0} />
-                    </linearGradient>
-                  ))}
-                </defs>
-
-                {showGrid && <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />}
-                
-                <XAxis 
-                  dataKey="timestamp" 
-                  stroke="#94a3b8" 
-                  fontSize={11} 
-                  tickLine={false} 
-                  axisLine={{ stroke: '#cbd5e1' }}
-                  minTickGap={40}
-                />
-
-                <YAxis 
-                  stroke="#94a3b8" 
-                  fontSize={11} 
-                  tickLine={false} 
-                  axisLine={{ stroke: '#cbd5e1' }}
-                  unit={scalingMode === 'normalized' ? '%' : ''}
-                  domain={scalingMode === 'normalized' ? [0, 100] : ['auto', 'auto']}
-                  tickFormatter={(val) => Number(val).toFixed(scalingMode === 'normalized' ? 0 : 1)}
-                />
-
-                <Tooltip 
-                  contentStyle={{ 
-                    borderRadius: '10px', 
-                    border: '1px solid #e2e8f0', 
-                    boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)',
-                    backgroundColor: '#ffffff',
-                    fontSize: '12px',
-                    padding: '10px 14px'
-                  }}
-                  labelStyle={{ fontWeight: 'bold', color: '#0f172a', marginBottom: '6px' }}
-                  formatter={(value: any, name: any) => {
-                    const tag = activeTags.find(t => t.id === name || `${t.id}_norm` === name);
-                    if (!tag) return [value, name];
-                    return [
-                      scalingMode === 'normalized' 
-                        ? `${Number(value).toFixed(1)}% (Raw ~${chartData.find(d => d[tag.id])?.[tag.id] ?? '-'} ${tag.unit})` 
-                        : `${value} ${tag.unit}`,
-                      tag.name
-                    ];
-                  }}
-                />
-
-                {/* Render Lines for each active tag */}
-                {activeTags.map((tag) => {
-                  const isVisible = tagVisibility[tag.id] !== false;
-                  if (!isVisible) return null;
-
-                  const dataKey = scalingMode === 'normalized' ? `${tag.id}_norm` : tag.id;
-
-                  return (
-                    <React.Fragment key={tag.id}>
-                      {showAreaGradient && (
-                        <Area
-                          type={curveType}
-                          dataKey={dataKey}
-                          fill={`url(#grad_${tag.id})`}
-                          stroke="none"
-                          isAnimationActive={false}
-                        />
-                      )}
-                      <Line 
-                        type={curveType} 
-                        dataKey={dataKey} 
-                        name={tag.name}
-                        stroke={tag.color} 
-                        strokeWidth={2.2} 
-                        dot={showDataPoints ? { r: 2.5, fill: tag.color } : false}
-                        activeDot={{ r: 6, fill: tag.color, stroke: '#ffffff', strokeWidth: 2 }}
-                        isAnimationActive={false}
-                      />
-                    </React.Fragment>
-                  );
-                })}
-              </ComposedChart>
-            </ResponsiveContainer>
-          </div>
-
-          {/* Interactive Chart Legend */}
-          <div className="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-center gap-4 text-xs">
-            {activeTags.map(tag => {
-              const isVisible = tagVisibility[tag.id] !== false;
-              return (
-                <button
-                  key={tag.id}
-                  onClick={() => handleToggleVisibility(tag.id)}
-                  className={`flex items-center gap-2 px-2.5 py-1 rounded-md transition-all ${
-                    isVisible ? 'bg-slate-100 text-slate-800 font-semibold' : 'text-slate-400 opacity-50 line-through'
-                  }`}
-                >
-                  <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: tag.color }}></span>
-                  <span>{tag.name}</span>
-                  <span className="text-[10px] font-mono text-slate-500">[{tag.unit || 'unit'}]</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
+        <TrendChart
+          chartContainerRef={chartContainerRef}
+          chartData={chartData}
+          activeTags={activeTags}
+          tagVisibility={tagVisibility}
+          onToggleVisibility={handleToggleVisibility}
+          scalingMode={scalingMode}
+          curveType={curveType}
+          showAreaGradient={showAreaGradient}
+          showGrid={showGrid}
+          showDataPoints={false}
+          isLoading={isLoading}
+          hasHistoryResponse={Boolean(historyData)}
+          dataError={dataError}
+          outOfRangeTags={outOfRangeTags}
+        />
       </div>
 
-      {/* STATISTICAL SUMMARY TABLE FOR COMPARED TAGS */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <BarChart2 className="w-4 h-4 text-indigo-600" />
-            <h4 className="font-bold text-slate-800 text-sm">{t('hist.stats.title')}</h4>
-          </div>
-          <span className="text-xs text-slate-500 font-mono">
-            {t('hist.stats.window', { preset: timePreset.toUpperCase(), bucket: historyData?.[0]?.intervalSec ?? 'auto', n: chartData.length })}
-          </span>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs border-collapse">
-            <thead>
-              <tr className="border-b border-slate-200 bg-slate-100/50 font-bold text-slate-600">
-                <th className="py-3 px-4">{t('hist.stats.col.tag')}</th>
-                <th className="py-3 px-4">{t('hist.stats.col.channel')}</th>
-                <th className="py-3 px-4">{t('hist.stats.col.unit')}</th>
-                <th className="py-3 px-4 text-right">{t('hist.stats.col.latest')}</th>
-                <th className="py-3 px-4 text-right">{t('hist.stats.col.min')}</th>
-                <th className="py-3 px-4 text-right">{t('hist.stats.col.max')}</th>
-                <th className="py-3 px-4 text-right">{t('hist.stats.col.avg')}</th>
-                <th className="py-3 px-4 text-right">{t('hist.stats.col.std')}</th>
-                <th className="py-3 px-4 text-right">{t('hist.stats.col.delta')}</th>
-                <th className="py-3 px-4 text-center">{t('hist.stats.col.quality')}</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 text-slate-700">
-              {tagStatistics.map(stat => {
-                const tagMeta = activeTags.find(t => t.id === stat.tagId);
-                const delta = Number((stat.max - stat.min).toFixed(2));
-
-                const fmtVal = (v: number): string | number =>
-                  stat.isBool ? (v >= 0.5 ? 'true' : 'false') : v;
-                return (
-                  <tr key={stat.tagId} className="hover:bg-slate-50/80 transition-colors">
-                    <td className="py-3 px-4 font-bold flex items-center gap-2">
-                      <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: stat.color }}></span>
-                      <span className="font-mono text-slate-900">{stat.name}</span>
-                    </td>
-                    <td className="py-3 px-4 text-slate-500 font-mono text-[11px]">
-                      {tagMeta?.channel || '-'}
-                    </td>
-                    <td className="py-3 px-4 font-bold text-slate-600 font-mono">
-                      {stat.unit || '-'}
-                    </td>
-                    <td className={`py-3 px-4 text-right font-mono font-bold ${stat.quality === 'Bad' ? 'text-slate-400' : 'text-indigo-600'}`}>
-                      {fmtVal(stat.current)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono text-emerald-700" title={stat.outOfRange ? t('hist.range.cell', { range: stat.outOfRange }) : undefined}>
-                      {fmtVal(stat.min)}
-                    </td>
-                    <td className={`py-3 px-4 text-right font-mono ${stat.outOfRange ? 'text-amber-700 font-bold' : 'text-rose-700'}`}>
-                      {stat.outOfRange && <AlertTriangle className="w-3 h-3 inline mr-1 -mt-0.5 text-amber-500" />}
-                      {fmtVal(stat.max)}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono font-semibold text-slate-800">
-                      {stat.isBool ? '—' : stat.avg}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono text-slate-600">
-                      ±{stat.stdDev}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono text-slate-700">
-                      {delta}
-                    </td>
-                    <td className="py-3 px-4 text-center">
-                      {stat.quality === 'Good' ? (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
-                          <Check className="w-3 h-3" /> {t('hist.stats.good')}
-                        </span>
-                      ) : (
-                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          stat.quality === 'Bad'
-                            ? 'bg-rose-100 text-rose-800'
-                            : stat.quality === 'Uncertain'
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-slate-100 text-slate-500'
-                        }`}>
-                          {stat.quality === 'Bad'
-                            ? t('hist.stats.bad')
-                            : stat.quality === 'Uncertain'
-                              ? t('hist.stats.uncertain')
-                              : t('hist.stats.noData')}
-                        </span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
+      <EnvelopeStatsTable
+        tagStatistics={tagStatistics}
+        activeTags={activeTags}
+        chLabel={chLabel}
+        timePreset={timePreset}
+        bucketLabel={historyData?.[0]?.intervalSec ? `${historyData[0].intervalSec}s` : t('hist.stats.bucketAuto')}
+        pointCount={chartData.length}
+      />
     </div>
   );
 }

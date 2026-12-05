@@ -3,7 +3,7 @@
 [![CI](https://github.com/troubleduxj/IotConnector/actions/workflows/ci.yml/badge.svg)](https://github.com/troubleduxj/IotConnector/actions/workflows/ci.yml)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)](LICENSE)
 
-Factory Bridge 是一套工业物联网（IIoT）边缘网关：一个 Go 编写的单文件网关，负责采集 PLC、仪表和楼宇设备的数据，写入时序库、上报北向 MQTT；配套一个 Web 控制台，用来配置通道和位号、查看实时值与历史曲线、管理告警、配方和边缘脚本。
+Factory Bridge 是一套工业物联网（IIoT）边缘网关：基于纯 Go（`CGO_ENABLED=0`）编写的单可执行文件网关，负责采集 PLC、仪表、楼宇设备、关系型数据库与 HTTP 接口数据，多活写入多款时序库、上报北向 MQTT / Sparkplug B，并通过标准 **MCP（Model Context Protocol）** 向外部 AI Agent 安全开放产线观测、排障与受控控制能力；配套现代亮/暗双模式 Web 控制台，提供设备建模、点表模板库、实时监控、历史分析、只读库探查、告警、配方、边缘脚本与 AI 接入治理。
 
 > **许可**：本项目仅允许个人、学习、研究等**非商业用途**，禁止商用。详见 [许可协议](#许可协议)。
 
@@ -11,52 +11,55 @@ Factory Bridge 是一套工业物联网（IIoT）边缘网关：一个 Go 编写
 
 ## 功能
 
-- **10 种南向协议**：Siemens S7、Modbus TCP、Mitsubishi MELSEC、Omron FINS、EtherNet/IP（Rockwell）、OPC UA、MQTT、SNMP、BACnet/IP、IEC 60870-5-104。全部为 Go 原生驱动。
-- **采集调度**：按通道周期轮询，相位错开启动，可一键重均衡；每通道统计收发帧数、错误、超时和平均周期延迟。
-- **位号质量**：单个位号读失败只标记该位号为 Bad，不让整个通道离线。
-- **配置热更新**：修改通道或位号只重启受影响的通道，其余通道继续采集；北向 MQTT 设置改后立即生效。
-- **时序存储**：写入 TDengine 超级表，网关断线期间点位进入本地队列，恢复后补写；首次连接自动建库建表。
-- **历史查询**：多位号同屏对比、原始值与归一化两种刻度、统计包络（最小、最大、均值、标准差），可导出 PNG、SVG、CSV。
-- **告警**：高限、低限、偏差、变化率四类规则；确认机制；Webhook、钉钉、企业微信、邮件四种通知渠道。
-- **北向 MQTT / Sparkplug B**：NBIRTH、DBIRTH、DDATA、NDEATH，离线排队后补发；设备影子同时发布 reported 与 desired 值。
-- **配方**：多套工艺参数，版本号自动递增，一键下发到控制器，下发记录可追溯。
-- **边缘脚本**：JavaScript（goja），在隔离子进程中运行；限时 1 秒、内存上限 64 MB，脚本失败时本次写值全部丢弃，连续失败 3 次自动停用。
-- **存储任务**：周期、死区、边沿、条件表达式四种触发方式。
-- **安全**：四级角色（viewer、operator、engineer、admin）、全部路由按角色授权、一次性 WebSocket 票据、登录失败锁定、审计日志；非回环地址强制 HTTPS，可设访问白名单；口令只写不读，配置备份默认不含口令。
-- **配置版本**：采集配置每次保存在 `gateway.db` 中留一个版本，可列出、导出和回退。
+- **12 种南向协议（纯 Go 原生驱动，零 CGO）**：
+  - 工业控制与仪表：Siemens S7、Modbus TCP、Mitsubishi MELSEC、Omron FINS、EtherNet/IP（Rockwell）、MQTT、SNMP、BACnet/IP、IEC 60870-5-104。
+  - **OPC UA 工业增强**：支持 Subscription 推送与轮询双模式、`GetEndpoints` 自动发现、`SignAndEncrypt` 安全信道与客户端 X.509 证书自动签发/下载、地址空间节点树懒加载浏览及勾选一键批量建点。
+  - **SQL / RDB 只读采集**：支持 MySQL、PostgreSQL、SQL Server、SQLite 四引擎只读查询、表结构探查与高水位游标断点续采。
+  - **HTTP / REST API 采集**：支持主动轮询与被动 Webhook 推流接入、Basic / Bearer / API Key / OAuth2 鉴权、JSONPath 字段提取、游标分页与实时联调探测。
+- **设备点表模板库与批量工程**：内置 **8 套工业标品模板**（三相电表、变频器、温湿度压差、S7-1500、OPC UA CNC、MELSEC、BACnet AHU、HTTP 状态接口）并支持自定义模板管理、JSON 导入导出与通道逆向「存为模板」；支持 `{{db}}`/`{{prefix}}` 占位符变量替换与多协议寄存器地址偏移；位号支持 RFC-4180 CSV 导入向导及原子级批量新建、多选批量编辑与批量删除。
+- **多时序库多活存储与只读探查**：插件化支持 **TDengine、InfluxDB v2、Apache IoTDB、内置 SQLite** 四引擎并存多活写入，按数据源隔离的离线 Outbox 断线续传、通道/规则定向路由、主查询源切换与留存策略热调整；内置 **4 层只读 SQL / Flux 安全查询探查器**（防注释绕过、防多语句注入、敏感表隔离、超时与行数硬限，支持导出 CSV）。
+- **工业级 MCP 协议（AI Agent 接入）**：内置纯 Go 零新增依赖 MCP Server（`2025-03-26`），同时提供 **远程 Streamable HTTP（`/mcp`）** 与 **本地 `stdio` 桥接（`factorybridge mcp`）**；开放 **16 个分级工具**（10 只读观测 + 3 运维排障 + 3 默认隐藏的受控写）、**5 个 Resources** 与 **3 个工业排障 Prompts**；支持在控制台签发/吊销按角色限权的 **独立 Agent API Key**（仅存 SHA-256 哈希，最高限 `engineer`），并对写操作实施「总开关 + 通道/位号白名单 + `engMin`/`engMax` 工程量程硬拦截 + `mcp:<actor>` 独立审计」防护。
+- **采集调度与位号质量**：按通道周期错峰调度、一键重均衡、每通道实时收发帧/明文追踪/平均周期延迟统计；单点读失败仅标记该位号 `Bad`，不拖垮整条通道；修改配置只热重载受影响通道。
+- **历史查询**：多位号同屏对比、跨数据源切换、原始值与归一化刻度、统计包络（最小、最大、均值、标准差），导出 PNG、SVG、CSV。
+- **告警与通知**：高限、低限、偏差、变化率四类规则、重复抑制与风暴限流、确认机制；支持 Webhook、钉钉、企业微信、邮件通知。
+- **北向 MQTT / Sparkplug B 与设备影子**：NBIRTH、DBIRTH、DDATA、NDEATH 离线队列续传；设备影子同步跟踪 `reported` 与 `desired` 偏差。
+- **配方与边缘脚本**：工艺配方版本管理与一键下发追溯；边缘脚本基于 goja 在隔离子进程运行（1 秒超时、64 MB 内存上限、连续失败自动停用），控制台内置 **CodeMirror 6** 语法高亮与实时位号自动补全编辑器。
+- **工业级安全与可运维性**：四级 RBAC（`viewer` / `operator` / `engineer` / `admin`，124 条路由全矩阵校验）、严格 CSP（`script-src 'self'` 零违规）、亮/暗双模式控制台、只写不读密钥脱敏、一次性 WS 票据、登录失败锁定、非回环强制 HTTPS、客户端网段白名单、配置版本回滚、OpenAPI 3.0.3 自动生成与全量审计日志。
 
 ---
 
 ## 架构
 
 ```
-现场设备（PLC / 仪表 / 变频器 / 楼宇 / 电力）
-   │  S7 · Modbus TCP · MELSEC · FINS · EtherNet/IP · OPC UA · MQTT · SNMP · BACnet/IP · IEC 104
+现场设备 / 上游系统（PLC · 仪表 · CNC · 楼宇 · 电力 · RDB · REST API）
+   │  S7 · Modbus · MELSEC · FINS · EIP · OPC UA · MQTT · SNMP · BACnet · IEC104 · SQL/RDB · HTTP
    ▼
-┌──────────────────────────── factorybridge（Go 单文件网关）────────────────────────────┐
-│  采集引擎（按通道调度、位号质量）                                                       │
-│     │                                                                                   │
-│     ├─▶ 实时推送（WebSocket，100 ms 合并）──────────────▶ Web 控制台（同端口托管）        │
-│     ├─▶ 时序存储（TDengine，断线排队补写）                                               │
-│     ├─▶ 告警 → 通知（Webhook / 钉钉 / 企微 / 邮件）                                       │
-│     ├─▶ 存储任务、边缘脚本（隔离子进程）、配方下发                                        │
-│     └─▶ 北向 MQTT / Sparkplug B（离线排队）与设备影子                                     │
-│                                                                                         │
-│  状态库 gateway.db（SQLite）：用户、会话、配置版本、历史、告警、审计、队列                │
-└─────────────────────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────── factorybridge（纯 Go 单文件网关）──────────────────────────────┐
+│  采集引擎（12 协议驱动、Subscription/轮询双模、位号质量、抓包与明文追踪）                        │
+│     │                                                                                        │
+│     ├─▶ 实时推送（WebSocket 100ms 批量合并）───────────▶ Web 控制台（同端口严格 CSP 托管）     │
+│     ├─▶ 多时序库多活管道（TDengine / InfluxDB v2 / IoTDB / SQLite，独立 Outbox + 只读探查）    │
+│     ├─▶ 告警中心 → 通知渠道（Webhook / 钉钉 / 企微 / 邮件）                                    │
+│     ├─▶ 存储任务、边缘脚本（隔离子进程）、配方下发、设备点表模板库                              │
+│     ├─▶ 北向 MQTT / Sparkplug B（离线排队）与设备影子                                          │
+│     └─▶ 工业 MCP Server（/mcp Streamable HTTP + factorybridge mcp stdio）────▶ 外部 AI Agent  │
+│            └─ 独立 Agent API Key（SHA-256）· 角色裁剪 · 默认只读 · 写白名单与量程围栏          │
+│                                                                                              │
+│  状态库 gateway.db（SQLite WAL）：用户、会话、Agent Key、配置版本、历史、告警、审计、Outbox    │
+└──────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### 目录结构
 
 | 目录 | 内容 |
 |---|---|
-| `apps/gateway-go` | Go 网关：`cmd/factorybridge`（命令行入口）与 `internal/`（采集、API、存储、北向、认证等） |
-| `apps/console` | Web 控制台：React 19、TypeScript、Vite、Tailwind CSS |
+| `apps/gateway-go` | Go 网关：`cmd/factorybridge`（含 `run`/`mcp`/`user`/`service` 等子命令）与 `internal/`（`acquisition`/`api`/`mcp`/`storage`/`northbound`/`auth`/`db` 等） |
+| `apps/console` | Web 控制台：React 19、TypeScript、Vite、Tailwind CSS 4、CodeMirror 6、Recharts、Zustand |
 | `tools/sim` | Modbus TCP 与 IEC 104 模拟器（开发与测试用） |
-| `e2e` | 端到端测试（Playwright）与自带测试环境 |
+| `e2e` | Playwright 端到端测试套件（核心链路、数据库探查与暗色主题、协议与批量点位、模板库、MCP 接入） |
 | `deploy` | 部署手册、Docker 镜像、systemd 参考单元、运行参数配置示例 |
 | `docs` | 安全验收清单、评审任务记录、需求与设计文档 |
-| `scripts` | 本地门禁、发布打包、压测、故障矩阵等脚本 |
+| `scripts` | 本地 CI 门禁（`ci-local.mjs`）、免 Docker 本机 E2E（`e2e-local.mjs`）、发布打包、压测与故障矩阵脚本 |
 
 ---
 
@@ -66,7 +69,7 @@ Factory Bridge 是一套工业物联网（IIoT）边缘网关：一个 Go 编写
 
 - Go 1.26 或更高
 - Node.js 22 与 pnpm 10
-- （可选）Docker：运行 TDengine、模拟器、e2e 测试
+- （可选）Docker：运行 TDengine / InfluxDB v2 / IoTDB、协议模拟器、容器化 E2E 测试
 
 ### 本地开发
 
@@ -76,7 +79,7 @@ pnpm dev:gateway        # Go 网关，开发模式，http://127.0.0.1:18080（�
 pnpm dev                # 控制台开发服务器，http://localhost:3000
 ```
 
-开发模式会自动创建开发账号，口令打印在网关日志里；也可以设 `FB_DEV_PASSWORD` 指定。浏览器打开 `http://localhost:3000` 登录。
+开发模式会自动创建开发账号 `dev`，口令打印在网关日志里；也可以设 `FB_DEV_PASSWORD` 指定。浏览器打开 `http://localhost:3000` 登录。
 
 ### 启动模拟器（可选）
 
@@ -87,7 +90,9 @@ pnpm --filter @iotconnector/sim iec104-sim    # IEC 104，默认 :2404
 
 其余协议可用 [ProtoForge](https://hub.docker.com/r/suoten/protoforge) 模拟，用法见 [deploy/README.md](deploy/README.md) 的"模拟器"一节。
 
-### 启用时序存储（可选）
+### 启用外部时序存储（可选）
+
+控制台「数据库」页支持在线动态新增并热切换 **TDengine**、**InfluxDB v2** 与 **Apache IoTDB**（内置本地 SQLite 开箱即用），也可通过环境变量引导默认 TDengine：
 
 ```bash
 docker run -d --name tdengine -p 16041:6041 tdengine/tdengine:3.3.6.13
@@ -98,9 +103,49 @@ FB_TDENGINE_URL=http://127.0.0.1:16041 FB_TDENGINE_PASSWORD=<口令> pnpm dev:ga
 
 ---
 
+## AI Agent（MCP）快速接入
+
+1. 在控制台进入 **系统配置 → AI / MCP 接入**，为外部 Agent 签发一个专用 **Agent API Key**（如 `viewer` 只读角色，前缀 `fbk_`）。
+2. 按客户端类型复制对应配置即可直接调用 `get_gateway_health`、`list_channels`、`read_live_values`、`query_tag_history`、`list_alarms` 等工具：
+
+**方式一：远程 Streamable HTTP（Antigravity / Dify / Cursor 等）**
+
+```json
+{
+  "mcpServers": {
+    "factorybridge": {
+      "url": "http://127.0.0.1:18080/mcp",
+      "headers": {
+        "Authorization": "Bearer fbk_<your-agent-api-key>"
+      }
+    }
+  }
+}
+```
+
+**方式二：本地 stdio 桥接（Claude Desktop / Codex 等）**
+
+```json
+{
+  "mcpServers": {
+    "factorybridge": {
+      "command": "factorybridge",
+      "args": ["mcp", "--url", "http://127.0.0.1:18080/mcp"],
+      "env": {
+        "FB_MCP_TOKEN": "fbk_<your-agent-api-key>"
+      }
+    }
+  }
+}
+```
+
+> 出厂默认**严格只读**（`allowWriteTools: false`），写操作工具（`ack_alarm`、`write_tag_value`、`apply_device_template`）默认完全隐藏并硬拒绝；仅在管理员显式启用并配置通道/位号白名单与工程量程围栏后开放。
+
+---
+
 ## 部署
 
-发布包是单个可执行文件加控制台静态文件，网关在同一端口托管控制台。
+发布包是单个零 CGO 可执行文件加控制台静态文件，网关在同一端口托管控制台与 `/mcp` 端点。
 
 ```bash
 pnpm release                     # 产出 dist/release/<版本>/ 下的 Windows 与 Linux 包
@@ -125,6 +170,7 @@ factorybridge service start
 
 ```
 factorybridge run       前台运行网关
+factorybridge mcp       启动本地 stdio ↔ 网关 /mcp 的 MCP 协议桥接（供桌面 AI Agent 调用）
 factorybridge service   安装、卸载、启停系统服务（Windows 服务或 systemd）
 factorybridge user      管理用户（create / list / passwd / role / unlock / disable / enable / delete）
 factorybridge config    查看与导出配置版本（list / export）
@@ -138,38 +184,42 @@ factorybridge version   显示版本、提交号与构建时间
 
 运行参数的优先级：命令行参数 > 环境变量 > 配置文件 > 默认值。
 
-- **环境变量**：统一用 `FB_` 前缀，例如 `FB_PORT`、`FB_DATA_DIR`、`FB_TDENGINE_URL`。完整列表见 [.env.example](.env.example)。旧名 `GATEWAY_GO_*`、`TDENGINE_*` 本版本仍可用，启动时会提示弃用。
+- **环境变量**：统一用 `FB_` 前缀，例如 `FB_PORT`、`FB_DATA_DIR`、`FB_TDENGINE_URL`、`FB_MCP_URL`、`FB_MCP_TOKEN`。完整列表见 [.env.example](.env.example)。旧名 `GATEWAY_GO_*`、`TDENGINE_*` 本版本仍可用，启动时会提示弃用。
 - **配置文件**：`factorybridge run --config <文件>`，YAML 格式，示例见 [deploy/factorybridge.example.yaml](deploy/factorybridge.example.yaml)。口令、令牌和开发模式只能用环境变量设置。
-- **采集配置**（通道、位号、告警、脚本等）通过控制台或 API 修改，保存在数据目录的 `gateway.db` 中，`config.json` 是同步写出的镜像。
+- **采集配置**（通道、位号、模板、多数据源、告警、脚本、MCP 策略等）通过控制台或 API 修改，保存在数据目录的 `gateway.db` 中，`config.json` 是同步写出的镜像；Agent API Key 哈希独立保存于 `gateway.db`，不写入 `config.json`。
 
 ## API
 
-- 所有接口可通过 `/api/v1/...` 访问，与 `/api/...` 等价。
-- 错误统一返回 `{"ok": false, "error": "<说明>", "code": "<代码>"}`。
-- 接口清单可在控制台"系统配置"里下载 OpenAPI 文档，或请求 `GET /api/system/openapi.json`。
+- 所有 REST 接口可通过 `/api/v1/...` 访问，与 `/api/...` 等价；错误统一返回 `{"ok": false, "error": "<说明>", "code": "<代码>"}`。
+- 完整 **OpenAPI 3.0.3** 规范文档可在控制台「系统配置」下载，或请求 `GET /api/system/openapi.json`。
+- MCP Streamable HTTP 端点挂载于 `POST / GET / DELETE /mcp`，严格遵循 JSON-RPC 2.0 报文格式。
 
 ---
 
 ## 开发与测试
 
 ```bash
-node scripts/ci-local.mjs --quick    # 本地门禁：类型检查、单元测试、go vet、go test、go build
+node scripts/ci-local.mjs --quick    # 本地门禁：类型检查、Vitest、go vet、go test、go build
+node scripts/e2e-local.mjs           # 免 Docker 本机全量 Playwright E2E（自动构包、隔离启动、测完回收）
 pnpm test                            # 控制台单元测试（Vitest）
-cd apps/gateway-go && go test ./...  # 网关单元测试
-pnpm e2e:docker                      # 端到端测试，见下
+cd apps/gateway-go && go test ./...  # 网关单元测试（含 124 路由 RBAC 矩阵、OpenAPI 与 MCP 协议测试）
+pnpm e2e:docker                      # 容器化端到端测试，见下
 ```
 
 ### 端到端测试
 
-```bash
-pnpm e2e:docker                 # 构建 linux 发布包 → 容器里起网关与 IEC 104 模拟器 → Playwright 跑测试 → 拆除
-pnpm e2e:docker --skip-build    # 复用 dist/release 里最新的 linux/amd64 包
-pnpm e2e:docker --keep          # 测试后保留测试栈便于排查（docker compose -p fbe2e down -v 清理）
-```
+- **免 Docker 本机一键 E2E（推荐日常开发）**：
+  ```bash
+  node scripts/e2e-local.mjs          # 等价于 pnpm run e2e:local，自动校验零 CSP / 零 Console Error
+  ```
+- **容器化 E2E**：
+  ```bash
+  pnpm e2e:docker                 # 构建 linux 发布包 → 容器里起网关与 IEC 104 模拟器 → Playwright 跑测试 → 拆除
+  pnpm e2e:docker --skip-build    # 复用 dist/release 里最新的 linux/amd64 包
+  pnpm e2e:docker --keep          # 测试后保留测试栈便于排查（docker compose -p fbe2e down -v 清理）
+  ```
 
-只需要 Docker，不依赖本机已运行的网关、控制台或浏览器。测试账号和口令每次随机生成，测试配置在 `e2e/fixtures/config.json`。失败时的 HTML 报告、截图和 trace 在 `.tmp/e2e-report/`。
-
-针对本机已运行的网关（使用系统 Edge）：`E2E_BASE_URL=http://127.0.0.1:18080 E2E_USER=<用户> E2E_PASSWORD=<口令> pnpm e2e`。
+针对本机已运行的网关（使用系统 Edge）：`E2E_BASE_URL=http://127.0.0.1:18080 E2E_USER=<用户> E2E_PASSWORD=<口令> pnpm e2e`。失败时的 HTML 报告、截图和 trace 在 `.tmp/e2e-report/`。
 
 ### 持续集成
 
@@ -184,9 +234,9 @@ pnpm e2e:docker --keep          # 测试后保留测试栈便于排查（docker 
 
 | 部分 | 选型 |
 |---|---|
-| 网关 | Go 1.26；SQLite（modernc.org/sqlite，纯 Go）；goja（脚本）；gos7、gopcua、gosnmp、paho.mqtt 等协议库 |
-| 控制台 | React 19、TypeScript、Vite、Tailwind CSS 4、Recharts、Zustand |
-| 时序库 | TDengine 3.3（超级表 + 子表） |
+| 网关 | Go 1.26（`CGO_ENABLED=0`）；SQLite（`modernc.org/sqlite` 纯 Go）；纯 Go `internal/mcp`；goja（边缘脚本）；gos7、gopcua、gosnmp、paho.mqtt、mysql、pgx、go-mssqldb 等协议/驱动库 |
+| 控制台 | React 19、TypeScript、Vite、Tailwind CSS 4、CodeMirror 6、Recharts、Zustand |
+| 时序库 | 多引擎插件化：TDengine 3.3、InfluxDB v2、Apache IoTDB REST v2、内置 SQLite |
 | 测试 | Go testing、Vitest、Playwright |
 
 ---

@@ -326,7 +326,7 @@ export default function ApplyTemplateModal({
           {hasPreviewError && (
             <div className="px-3 py-2 rounded-lg bg-rose-50 dark:bg-rose-500/15 border border-rose-300 dark:border-rose-500/40 text-rose-700 dark:text-rose-300 flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>部分实例化地址存在越界或未填占位符，请检查上方偏移量与变量值。</span>
+              <span>{t('dev.tpl.addrErrHint')}</span>
             </div>
           )}
 
@@ -351,7 +351,7 @@ export default function ApplyTemplateModal({
                     <tr key={row.key} className={row.error ? 'bg-rose-50/60 dark:bg-rose-500/10' : row.duplicate ? 'opacity-55' : ''}>
                       <td className="px-3 py-1.5 font-semibold text-slate-800 dark:text-slate-100">
                         {row.name}
-                        {row.duplicate && <span className="ml-1.5"><Badge tone="warn">跳过重复</Badge></span>}
+                        {row.duplicate && <span className="ml-1.5"><Badge tone="warn">{t('dev.tpl.skipDupBadge')}</Badge></span>}
                       </td>
                       <td className={`px-3 py-1.5 ${row.error ? 'text-rose-600 dark:text-rose-400 font-bold' : 'text-indigo-700 dark:text-indigo-300'}`}>
                         {row.address}

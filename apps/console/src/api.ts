@@ -1149,6 +1149,14 @@ export interface NorthboundConfig {
   edgeNodeId: string;
   dataFlushMs: number;
   legacyCmdTopic?: boolean;
+  /** 可选企业 CA 证书（PEM 内容或路径） */
+  caCert?: string;
+  /** 可选 mTLS 客户端证书（PEM 内容或路径） */
+  clientCert?: string;
+  /** 可选 mTLS 客户端私钥（只写不读，clientKeySet 表示已配置） */
+  clientKey?: string;
+  clientKeySet?: boolean;
+  insecureSkipVerify?: boolean;
 }
 
 export interface NorthboundStatus {

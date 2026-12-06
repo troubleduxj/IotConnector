@@ -227,7 +227,7 @@ export default function DeviceTemplateLibrary({
                   className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
                 >
                   {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                  {isExpanded ? '收起点表预览' : `查看 ${tpl.tags.length} 个点位定义`}
+                  {isExpanded ? t('dev.tpl.collapsePreview') : t('dev.tpl.expandPreview', { n: tpl.tags.length })}
                 </button>
 
                 {isExpanded && (

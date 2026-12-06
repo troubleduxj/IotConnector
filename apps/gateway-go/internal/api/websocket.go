@@ -203,6 +203,9 @@ func (s *Server) handleWebSocketMessage(client *wsClient, message wsClientMessag
 		}
 		value, err := decodeWriteValue(message.Value)
 		if err == nil {
+			err = s.ValidateTagWriteBounds(message.TagID, value)
+		}
+		if err == nil {
 			writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			err = s.engine.Write(writeCtx, message.TagID, value)
 			cancel()
@@ -211,6 +214,8 @@ func (s *Server) handleWebSocketMessage(client *wsClient, message wsClientMessag
 				s.shadowStore.SetDesired(message.TagID, wireValue(value), client.actor)
 				s.scheduleShadowPublish()
 			}
+		} else if message.TagID != "" {
+			s.recordWriteBy(client.actor, message.TagID, value, err)
 		}
 		result := map[string]any{"type": "write-result", "tagId": message.TagID, "ok": err == nil}
 		if err != nil {

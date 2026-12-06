@@ -171,6 +171,13 @@ func (s *Server) prometheusMetrics(w http.ResponseWriter, _ *http.Request) {
 	f("# HELP factorybridge_websocket_clients Active WebSocket clients.\n# TYPE factorybridge_websocket_clients gauge\nfactorybridge_websocket_clients %d\n", s.ws.clientCount())
 	f("# HELP factorybridge_websocket_dropped_total Messages dropped because a WebSocket client's send buffer was full.\n# TYPE factorybridge_websocket_dropped_total counter\nfactorybridge_websocket_dropped_total %d\n", s.ws.dropped.Load())
 
+	// TLS certificate expiry gauge (when HTTPS is active)
+	if s.tlsCertExpiry != nil {
+		if secs, ok := s.tlsCertExpiry(); ok {
+			f("# HELP factorybridge_tls_cert_expiry_seconds Seconds remaining until the active TLS server certificate expires.\n# TYPE factorybridge_tls_cert_expiry_seconds gauge\nfactorybridge_tls_cert_expiry_seconds %.0f\n", secs)
+		}
+	}
+
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	f("# HELP factorybridge_go_goroutines Number of active goroutines.\n# TYPE factorybridge_go_goroutines gauge\nfactorybridge_go_goroutines %d\n", runtime.NumGoroutine())

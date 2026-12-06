@@ -350,3 +350,35 @@ Modbus TCP、S7、MELSEC、FINS、EtherNet/IP、OPC UA、SNMP、BACnet、MQTT。
 
 `docker-compose.yml`：Go 网关 + TDengine + ProtoForge 协议模拟器 + IEC104 模拟器。用法见文件头注释。
 演示栈的端口只绑定 `127.0.0.1`，并使用 TDengine 的默认密码。生产环境不要使用该栈，见上文「TDengine」。
+
+
+---
+
+## 静态密钥加密与 TLS 证书热重载
+
+- **静态配置加密（AES-256-GCM）**：网关启动时自动启用静态密钥加密，`config.json` 与 `gateway.db` 的 `config_versions` 中的口令、Token、API Key、Webhook URL 与私钥字段均以 `enc:v1:...` 密文落盘。
+  - 优先使用环境变量 `FB_MASTER_KEY`（支持 64 位 hex、32 字节 Base64 或强口令）；
+  - 未设置 `FB_MASTER_KEY` 时自动在 `<数据目录>/master.key` 生成 256-bit 随机密钥（权限 `0600` / Windows 严格 ACL）。**迁移或备份数据时请妥善保管 `master.key` 或 `FB_MASTER_KEY`。**
+- **TLS 证书零停机热重载**：当使用 `--tls-cert` / `--tls-key` 挂载企业证书时，更新磁盘上的证书与私钥文件后网关将在 30 秒内自动热加载，无需重启服务中断采集；同时 `/metrics` 持续暴露 `factorybridge_tls_cert_expiry_seconds` 供 Prometheus 监控证书到期。
+
+## 运维自检、热备份恢复与健康检查
+
+```bash
+# 1. 上线前/排障体检（支持 --json）
+factorybridge doctor --data-dir /var/lib/factorybridge --port 18080
+
+# 2. 不停机在线一致热备份（SQLite VACUUM INTO + 配置 + master.key + TLS + SHA256SUMS）
+factorybridge backup --data-dir /var/lib/factorybridge --out /backup/fb-20261206.tar.gz
+
+# 3. 停机恢复（严格校验 SHA256SUMS 与路径安全；覆盖已有目录须加 --force）
+factorybridge restore --data-dir /var/lib/factorybridge --in /backup/fb-20261206.tar.gz --force
+
+# 4. 容器或探活脚本健康检查（distroless Docker 镜像已内置为 HEALTHCHECK）
+factorybridge healthcheck --url https://127.0.0.1:18080/api/health --insecure
+```
+
+## 监控与告警模板
+
+`deploy/monitoring/` 目录内置了与网关 `/metrics` 指标对齐的开箱即用交付件：
+- `deploy/monitoring/grafana-dashboard.json`：通道健康度、采集周期延迟、多时序库 Outbox 积压、SQLite 批量写入、北向 MQTT 与 TLS 证书余量监控大盘；
+- `deploy/monitoring/prometheus-alerts.yml`：通道离线、Outbox 积压、写库失败与 TLS 证书 30 天临期告警规则。

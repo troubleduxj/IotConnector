@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -51,6 +52,46 @@ func (s *Server) recordMCPAudit(ctx context.Context, caller mcp.Caller, action, 
 	}
 }
 
+type mcpRateLimiter struct {
+	mu      sync.Mutex
+	buckets map[string][]time.Time
+}
+
+func newMCPRateLimiter() *mcpRateLimiter {
+	return &mcpRateLimiter{buckets: make(map[string][]time.Time)}
+}
+
+// Allow enforces a 1-minute sliding window request cap per authenticated caller key.
+func (l *mcpRateLimiter) Allow(key string, limit int) bool {
+	if l == nil || limit <= 0 {
+		return true
+	}
+	now := time.Now()
+	cutoff := now.Add(-time.Minute)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.buckets) > 4096 {
+		for k, hits := range l.buckets {
+			if len(hits) == 0 || hits[len(hits)-1].Before(cutoff) {
+				delete(l.buckets, k)
+			}
+		}
+	}
+	hits := l.buckets[key]
+	kept := hits[:0]
+	for _, ts := range hits {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= limit {
+		l.buckets[key] = kept
+		return false
+	}
+	l.buckets[key] = append(kept, now)
+	return true
+}
+
 // mcpEndpoint handles Streamable HTTP requests on POST / GET / DELETE /mcp.
 func (s *Server) mcpEndpoint(w http.ResponseWriter, r *http.Request) {
 	mcpCfg := s.mcpConfig()
@@ -71,6 +112,24 @@ func (s *Server) mcpEndpoint(w http.ResponseWriter, r *http.Request) {
 		AllowWriteTools: mcpCfg.AllowWriteTools,
 	}
 	ctx := context.WithValue(r.Context(), mcpClientIPKey{}, s.clientKey(r))
+	if r.Method == http.MethodPost && s.mcpLimiter != nil {
+		bucketKey := p.UserID
+		if bucketKey == "" {
+			bucketKey = caller.Username
+		}
+		if !s.mcpLimiter.Allow(bucketKey, mcpCfg.RateLimitPerMin) {
+			s.recordMCPAudit(ctx, caller, "mcp.ratelimit.exceeded", bucketKey, map[string]any{"limitPerMin": mcpCfg.RateLimitPerMin})
+			w.Header().Set("Retry-After", "60")
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(mcp.Response{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   mcp.NewRPCError(-32029, fmt.Sprintf("MCP rate limit exceeded (%d requests/min); retry after 60s", mcpCfg.RateLimitPerMin)),
+			})
+			return
+		}
+	}
 	s.mcpServer.ServeHTTP(w, r.WithContext(ctx), caller)
 }
 

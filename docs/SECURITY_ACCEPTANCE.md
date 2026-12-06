@@ -130,10 +130,13 @@ Windows 上的命令用 PowerShell 执行。Linux 上的命令用 bash 执行。
   - 验证：调用 `GET /api/config`，搜索 `password`、`secret`、`token`、`apiKey`。`GET /api/channels` 返回的是运行状态，不是配置。
   - 期望：这些键的值为空，并带有 `...Set` 标记，或不出现。
 
+- [ ] 静态配置口令已启用 AES-256-GCM 加密，未明文落盘
+  - 验证：检查 `<数据目录>/config.json` 中通道/数据库/北向/通知口令字段，以及 `factorybridge doctor --data-dir <数据目录>` 输出的 `master_key` 状态。
+  - 期望：敏感字段以 `enc:v1:` 密文形式保存（或使用 `${ENV:...}` 环境变量引用），无明文口令；`FB_MASTER_KEY` 已设置，或 `<数据目录>/master.key` 权限为 `600`（Windows 仅限 SYSTEM/Administrators/服务账号）。
+
 - [ ] 配置备份文件的保管符合要求
-  - 验证：`GET /api/system/config-backup` 下载的文件，以及 `<数据目录>/config.json`，检查是否含口令。
-  - 期望：默认备份文件中口令字段为空（带 `passwordSet` 等标记），不含明文口令。只有显式加 `?includeSecrets=1` 时才含口令，审计日志中该次备份的 `includeSecrets` 为 `true`。
-  - 说明：`config.json` 仍以明文保存口令。确认数据目录和含口令的完整备份只对运维人员开放。
+  - 验证：`GET /api/system/config-backup` 下载的文件，以及使用 `factorybridge backup --data-dir <数据目录> --out <归档.tar.gz>` 生成的完整热备归档。
+  - 期望：默认 HTTP 备份文件中口令字段为空（带 `passwordSet` 等标记），不含明文口令；完整热备归档含 `gateway.db`、`config.json`、`master.key`、`tls/` 与 `SHA256SUMS`，仅对运维负责人开放读取。
 
 - [ ] 数据目录权限符合要求
   - 验证：
@@ -188,9 +191,9 @@ Windows 上的命令用 PowerShell 执行。Linux 上的命令用 bash 执行。
 
 ## 七、备份与恢复
 
-- [ ] 备份方案已确定，并包含 `gateway.db`、`gateway.db-wal`、`gateway.db-shm`、`config.json` 与 `tls/`
-  - 验证：查看现场备份任务的配置。
-  - 期望：备份任务覆盖整个数据目录，或至少包含上述文件。只复制 `gateway.db` 而缺少 `-wal` 文件不符合要求。
+- [ ] 备份方案已确定，使用 `factorybridge backup` 在线一致热备并覆盖 `gateway.db`、`config.json`、`master.key`、`tls/` 与 `certs/`
+  - 验证：执行 `factorybridge backup --data-dir <数据目录> --out <归档.tar.gz>` 并在测试目录执行 `factorybridge restore --data-dir <测试目录> --in <归档.tar.gz>` 与 `factorybridge doctor --data-dir <测试目录>`。
+  - 期望：`backup` 基于 SQLite `VACUUM INTO` 生成一致性热快照与 `SHA256SUMS` 清单，`restore` 校验通过且 `doctor` 全部 `[OK]`。
 
 - [ ] 备份已在测试环境完整恢复过一次
   - 验证：在另一台主机或测试目录，把备份复制回数据目录，启动网关，登录，检查通道、位号和用户列表。
@@ -233,6 +236,32 @@ Windows 上的命令用 PowerShell 执行。Linux 上的命令用 bash 执行。
 - [ ] 版本号符合预期
   - 验证：`factorybridge version`。
   - 期望：输出的版本号与发布说明一致，不带 `-dirty` 后缀。带 `-dirty` 的包是从未提交的工作区构建的，不应上线。
+
+## 十、多时序库、新协议（SQL / HTTP / OPC UA）与 MCP AI 接入
+
+- [ ] 多时序库只读探查器（Query Explorer）强制只读与敏感表隔离
+  - 验证：在控制台「数据库 → 只读探查」中对 `local-sqlite` 执行 `SELECT * FROM users` 与 `DROP TABLE history_points`。
+  - 期望：两条语句均被 4 层只读守卫拒绝，且审计日志中留下 `database.query` 拒绝记录。
+
+- [ ] SQL / RDB 与 HTTP Webhook 采集凭据已脱敏且网络白名单生效
+  - 验证：检查 `GET /api/config` 中 RDB 口令、HTTP `apiKey` / `ingestToken` 均已置空并附 `...Set: true`；对配置了 `ingestToken` 的 HTTP Webhook 通道发送无令牌请求。
+  - 期望：无令牌 Webhook 推送返回 `401`；SQL/RDB 通道强制拒绝非只读 SQL 语句。
+
+- [ ] OPC UA 生产通道已启用签名加密并完成证书互信
+  - 验证：生产环境 OPC UA 通道采用 `SignAndEncrypt` 安全模式；通过 `GET /api/system/opcua-cert` 下载网关客户端 X.509 证书并导入 OPC UA 服务端信任列表。
+  - 期望：不以 `None` 模式明文传输生产控制数据。
+
+- [ ] MCP AI 服务安全护栏与 Agent API Key 策略核查
+  - 验证：检查 `GET /api/mcp/config` 与 `GET /api/mcp/keys`。
+  - 期望：
+    - 默认 `allowWriteTools` 为 `false`（严格只读）；若现场确需开启写工具，必须开启 `requireEngBounds: true` 并配置最小范围的 `writableChannelIds` / `writableTagIds` 白名单；
+    - 外部 Agent 使用独立签发的 `fbk_` API Key（角色按需授予 `viewer`/`operator`/`engineer`，严禁借用人工 `admin` 账号），不再使用的 Key 及时吊销；
+    - `rateLimitPerMin` 已按现场承载能力合理配置（默认 120 req/min）；
+    - 已配置 `engMin` / `engMax` 的控制位号在 REST、WebSocket、配方、MQTT `DCMD` 与 MCP 入口均拦截越界写入。
+
+- [ ] 现场运行前 `factorybridge doctor` 体检通过且 TLS 证书热重载正常
+  - 验证：执行 `factorybridge doctor --data-dir <数据目录>` 并检查 `/metrics` 中的 `factorybridge_tls_cert_expiry_seconds`。
+  - 期望：`doctor` 无 `[FAIL]` 项；Prometheus 采集到证书到期剩余秒数并配置了临期告警。
 
 ---
 

@@ -55,14 +55,34 @@ func encodeBody(cfg Config) ([]byte, error) {
 	return bytes.TrimSpace(b), nil
 }
 
+func (s *Store) encodeStorageBody(cfg Config) ([]byte, error) {
+	plain, err := encodeBody(cfg)
+	if err != nil || s.cipher == nil {
+		return plain, err
+	}
+	var tree any
+	if err := json.Unmarshal(plain, &tree); err != nil {
+		return nil, fmt.Errorf("encode config tree: %w", err)
+	}
+	encTree, err := encryptRawSecrets(s.cipher, tree)
+	if err != nil {
+		return nil, err
+	}
+	b, err := json.MarshalIndent(encTree, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("encode encrypted config: %w", err)
+	}
+	return bytes.TrimSpace(b), nil
+}
+
 func digest(body []byte) string {
 	sum := sha256.Sum256(body)
 	return hex.EncodeToString(sum[:])
 }
 
-// canonical 把任意 JSON 配置文本归一化（解析、迁移、重新编码），用于比较内容是否相同。
-func canonical(body []byte) ([]byte, Config, error) {
-	cfg, err := parse(body)
+// canonical 把任意 JSON 配置文本归一化（解析、透明解密、迁移、重新编码明文规范稿），用于语义内容比较。
+func (s *Store) canonicalPlain(body []byte) ([]byte, Config, error) {
+	cfg, err := parseWithCipher(body, s.cipher)
 	if err != nil {
 		return nil, Config{}, err
 	}
@@ -82,12 +102,14 @@ func (s *Store) latest(ctx context.Context) ([]byte, string, bool, error) {
 	return []byte(body), sum, true, nil
 }
 
-// insertVersion 写入一个新版本（内容与最新版本相同时跳过），并清理超出保留数的旧版本。
-func (s *Store) insertVersion(ctx context.Context, body []byte, actor string) error {
-	sum := digest(body)
+// insertVersionWithDigest 写入一个新版本（语义摘要与最新版本相同时跳过），并清理超出保留数的旧版本。
+func (s *Store) insertVersionWithDigest(ctx context.Context, storedBody []byte, semanticSum, actor string) error {
+	if semanticSum == "" {
+		semanticSum = digest(storedBody)
+	}
 	if _, latestSum, ok, err := s.latest(ctx); err != nil {
 		return err
-	} else if ok && latestSum == sum {
+	} else if ok && latestSum == semanticSum {
 		return nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -95,7 +117,7 @@ func (s *Store) insertVersion(ctx context.Context, body []byte, actor string) er
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO config_versions(saved_at, actor, sha256, body) VALUES (?, ?, ?, ?)`,
-		time.Now().UnixMilli(), actor, sum, string(body)); err != nil {
+		time.Now().UnixMilli(), actor, semanticSum, string(storedBody)); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("save config version: %w", err)
 	}
@@ -148,18 +170,27 @@ func (s *Store) loadDB() (Config, error) {
 		if !haveFile {
 			cfg = Config{SchemaVersion: CurrentSchemaVersion, Raw: map[string]any{}}
 		}
-		body, err := encodeBody(cfg)
+		plainBody, err := encodeBody(cfg)
 		if err != nil {
 			return Config{}, err
 		}
-		if err := s.insertVersion(ctx, body, "import:config.json"); err != nil {
+		plainSum := digest(plainBody)
+		storedBody, err := s.encodeStorageBody(cfg)
+		if err != nil {
 			return Config{}, err
 		}
-		s.saveMirrorDigest(ctx, digest(body))
-		return parse(body)
+		if err := s.insertVersionWithDigest(ctx, storedBody, plainSum, "import:config.json"); err != nil {
+			return Config{}, err
+		}
+		if s.cipher != nil && haveFile {
+			// Upgrade legacy plaintext config.json mirror on disk to encrypted secrets automatically.
+			_ = s.writeRawBytes(storedBody)
+		}
+		s.saveMirrorDigest(ctx, plainSum)
+		return parseWithCipher(storedBody, s.cipher)
 	}
 
-	dbBody, dbCfg, err := canonical(latestBody)
+	dbBody, dbCfg, err := s.canonicalPlain(latestBody)
 	if err != nil {
 		return Config{}, fmt.Errorf("latest config version is unreadable: %w", err)
 	}
@@ -181,12 +212,19 @@ func (s *Store) loadDB() (Config, error) {
 				}
 				return dbCfg, nil
 			}
-			if err := s.insertVersion(ctx, fileBody, "import:config.json"); err != nil {
+			storedFileBody, err := s.encodeStorageBody(fileCfg)
+			if err != nil {
 				return Config{}, err
+			}
+			if err := s.insertVersionWithDigest(ctx, storedFileBody, fileSum, "import:config.json"); err != nil {
+				return Config{}, err
+			}
+			if s.cipher != nil {
+				_ = s.writeRawBytes(storedFileBody)
 			}
 			s.saveMirrorDigest(ctx, fileSum)
 			s.importedEdit = true
-			return parse(fileBody)
+			return parseWithCipher(storedFileBody, s.cipher)
 		}
 		s.saveMirrorDigest(ctx, dbSum)
 		return dbCfg, nil
@@ -244,7 +282,7 @@ func (s *Store) Rollback(ctx context.Context, version int64, actor string) (Conf
 	if err != nil {
 		return Config{}, err
 	}
-	normBody, cfg, err := canonical([]byte(body))
+	normBody, cfg, err := s.canonicalPlain([]byte(body))
 	if err != nil {
 		return Config{}, fmt.Errorf("parse version %d: %w", version, err)
 	}
@@ -253,12 +291,16 @@ func (s *Store) Rollback(ctx context.Context, version int64, actor string) (Conf
 	}
 	// Always append a new audit-preserving version entry even if content matches another past version.
 	sum := digest(normBody)
+	storedBody, err := s.encodeStorageBody(cfg)
+	if err != nil {
+		return Config{}, err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Config{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO config_versions(saved_at, actor, sha256, body) VALUES (?, ?, ?, ?)`,
-		time.Now().UnixMilli(), fmt.Sprintf("rollback:%s:v%d", actor, version), sum, string(normBody)); err != nil {
+		time.Now().UnixMilli(), fmt.Sprintf("rollback:%s:v%d", actor, version), sum, string(storedBody)); err != nil {
 		_ = tx.Rollback()
 		return Config{}, fmt.Errorf("record rollback version: %w", err)
 	}
@@ -273,7 +315,7 @@ func (s *Store) Rollback(ctx context.Context, version int64, actor string) (Conf
 	if err := tx.Commit(); err != nil {
 		return Config{}, err
 	}
-	if err := s.writeFile(cfg); err != nil {
+	if err := s.writeRawBytes(storedBody); err != nil {
 		return Config{}, err
 	}
 	s.saveMirrorDigest(ctx, sum)

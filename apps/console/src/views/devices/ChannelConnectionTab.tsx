@@ -600,7 +600,7 @@ export default function ChannelConnectionTab({
                     id={fieldId}
                     type="password"
                     value={String(value ?? '')}
-                    placeholder={draft.params[`${field.key}Set`] === true ? '••••••（已保存，留空不变）' : ''}
+                    placeholder={draft.params[`${field.key}Set`] === true ? t('dev.param.secretSaved') : ''}
                     onChange={(e) => set(e.target.value)}
                     readOnly={readOnly}
                     className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded-md text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
@@ -626,7 +626,7 @@ export default function ChannelConnectionTab({
                     id={fieldId}
                     type={field.type === 'number' ? 'number' : 'text'}
                     value={value === undefined || value === null ? '' : String(value)}
-                    placeholder={field.key === 'filePath' ? 'C:/data/equipment_aoi.db 或 /mnt/aoi/device.db' : undefined}
+                    placeholder={field.key === 'filePath' ? t('dev.param.sqlitePath') : undefined}
                     min={field.min}
                     max={field.max}
                     step={field.step}

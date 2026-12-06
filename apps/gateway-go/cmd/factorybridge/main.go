@@ -68,6 +68,12 @@ func runGatewayContext(ctx context.Context, opts runOptions) int {
 	defer database.Close()
 	// 采集配置以 gateway.db 中的最新版本为准，config.json 是镜像（G6）。
 	store := config.NewStoreDB(dataDir, database)
+	if keySrc, encErr := store.EnableAtRestEncryption(); encErr != nil {
+		logger.Error("init at-rest secret encryption", "error", encErr)
+		return exitConfig
+	} else if keySrc != "" {
+		logger.Info("at-rest secret encryption enabled", "keySource", keySrc)
+	}
 	cfg, err := store.Load()
 	if err != nil {
 		logger.Error("load config", "error", err)
@@ -91,16 +97,18 @@ func runGatewayContext(ctx context.Context, opts runOptions) int {
 
 	allowedClients, _ := parseCIDRs(opts.allowCIDR) // 已在 cmdRun 中校验
 	var tlsConf *tls.Config
+	var certWatcher *certReloader
 	scheme := "http"
 	if !isLoopback(opts.host) || opts.tlsCert != "" {
-		cert, source, selfSigned, err := loadOrCreateCert(opts.tlsCert, opts.tlsKey, dataDir, opts.host)
+		cert, certPath, keyPath, selfSigned, err := loadOrCreateCertPaths(opts.tlsCert, opts.tlsKey, dataDir, opts.host)
 		if err != nil {
 			logger.Error("load TLS certificate", "error", err)
 			return exitConfig
 		}
-		tlsConf, scheme = tlsConfig(cert), "https"
+		certWatcher = newCertReloader(certPath, keyPath, cert)
+		tlsConf, scheme = tlsConfigWithReloader(certWatcher), "https"
 		if selfSigned {
-			logger.Warn("using a self-signed certificate; browsers will warn. Use --tls-cert/--tls-key with a CA-issued certificate in production", "cert", source)
+			logger.Warn("using a self-signed certificate; browsers will warn. Use --tls-cert/--tls-key with a CA-issued certificate in production", "cert", certPath)
 		}
 	}
 	if !isLoopback(opts.host) && len(allowedClients) == 0 {
@@ -168,35 +176,45 @@ func runGatewayContext(ctx context.Context, opts runOptions) int {
 			ShadowFile:     filepath.Join(dataDir, "shadow.json"),
 			CORSOrigins:    splitCSV(setting("corsOrigins", "")),
 			ListenPort:     port,
+			TLSCertExpiryFunc: func() (float64, bool) {
+				if certWatcher == nil {
+					return 0, false
+				}
+				return certWatcher.ExpirySeconds()
+			},
 		},
 	)
 	northboundPublisher := northbound.NewDB(northbound.ConfigFromRaw(cfg.Raw["northbound"]), database, stateBatch, filepath.Join(dataDir, "northbound.json"), toAcquisitionChannels(cfg), toAcquisitionTags(cfg))
 	northboundPublisher.OnCommand = func(name string, raw any) error {
-		_ = auditLogger.Record(audit.Event{Actor: "mqtt", Action: "mqtt.cmd", Target: name, Detail: map[string]any{"value": raw}})
 		// 按当前点表查找（C5）：启动后新增或改名的位号也能经 MQTT 下发。
 		if tag, ok := northboundPublisher.TagByName(name); ok {
+			var val acquisition.Value
 			switch value := raw.(type) {
 			case float64:
-				err := engine.Write(context.Background(), tag.ID, acquisition.NumberValue(value))
-				if err == nil {
-					serverHandler.SetShadowDesiredByName(name, raw, "mqtt")
-				}
-				return err
+				val = acquisition.NumberValue(value)
 			case bool:
-				err := engine.Write(context.Background(), tag.ID, acquisition.BoolValue(value))
-				if err == nil {
-					serverHandler.SetShadowDesiredByName(name, raw, "mqtt")
-				}
-				return err
+				val = acquisition.BoolValue(value)
 			case string:
-				err := engine.Write(context.Background(), tag.ID, acquisition.StringValue(value))
-				if err == nil {
-					serverHandler.SetShadowDesiredByName(name, raw, "mqtt")
-				}
-				return err
+				val = acquisition.StringValue(value)
 			default:
 				return fmt.Errorf("unsupported MQTT command value")
 			}
+			if boundsErr := serverHandler.ValidateTagWriteBounds(tag.ID, val); boundsErr != nil {
+				_ = auditLogger.Record(audit.Event{Actor: "mqtt", Action: "mqtt.cmd.blocked", Target: name, Detail: map[string]any{"value": raw, "error": boundsErr.Error()}})
+				return boundsErr
+			}
+			writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := engine.Write(writeCtx, tag.ID, val)
+			cancel()
+			detail := map[string]any{"value": raw}
+			if err != nil {
+				detail["error"] = err.Error()
+			}
+			_ = auditLogger.Record(audit.Event{Actor: "mqtt", Action: "mqtt.cmd", Target: name, Detail: detail})
+			if err == nil {
+				serverHandler.SetShadowDesiredByName(name, raw, "mqtt")
+			}
+			return err
 		}
 		return fmt.Errorf("unknown MQTT command metric: %s", name)
 	}

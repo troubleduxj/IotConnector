@@ -1,0 +1,84 @@
+groups:
+  - name: factorybridge-edge-gateway
+    interval: 30s
+    rules:
+      - alert: FactoryBridgeGatewayDown
+        expr: up{job=~".*factorybridge.*"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Factory Bridge gateway {{ $labels.instance }} is unreachable"
+          description: "Prometheus failed to scrape /metrics on {{ $labels.instance }} for more than 1 minute."
+
+      - alert: FactoryBridgeChannelOffline
+        expr: factorybridge_channel_up == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Southbound channel {{ $labels.name }} ({{ $labels.protocol }}) is offline"
+          description: "Channel {{ $labels.channel_id }} ({{ $labels.name }}) on {{ $labels.instance }} has been offline for over 2 minutes."
+
+      - alert: FactoryBridgeHighCycleLatency
+        expr: factorybridge_channel_avg_cycle_ms > 2000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High acquisition cycle latency on channel {{ $labels.name }}"
+          description: "Average poll cycle for {{ $labels.name }} ({{ $labels.protocol }}) exceeded 2000ms ({{ $value }}ms)."
+
+      - alert: FactoryBridgeStorageOutboxBacklog
+        expr: factorybridge_storage_sink_queue_items > 10000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TSDB sink {{ $labels.sink_id }} ({{ $labels.driver }}) outbox backlog > 10,000"
+          description: "Offline outbox queue for sink {{ $labels.sink_id }} currently holds {{ $value }} buffered items."
+
+      - alert: FactoryBridgeStorageDroppedPoints
+        expr: increase(factorybridge_storage_sink_dropped_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TSDB sink {{ $labels.sink_id }} is dropping telemetry points"
+          description: "Outbox overflow occurred on sink {{ $labels.sink_id }} ({{ $labels.driver }}): {{ $value }} points dropped in 5m."
+
+      - alert: FactoryBridgeSQLiteBatchFailures
+        expr: increase(factorybridge_db_batch_failures_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "SQLite state batch commit failures detected"
+          description: "Gateway {{ $labels.instance }} recorded {{ $value }} SQLite batch flush errors in the last 5 minutes."
+
+      - alert: FactoryBridgeNorthboundDisconnected
+        expr: factorybridge_northbound_connected == 0 and factorybridge_northbound_queued_messages > 0
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Northbound MQTT / Sparkplug B disconnected with queued messages"
+          description: "Gateway {{ $labels.instance }} has {{ $value }} northbound messages queued while disconnected from broker."
+
+      - alert: FactoryBridgeTLSCertExpiringSoon
+        expr: factorybridge_tls_cert_expiry_seconds < 30 * 86400 and factorybridge_tls_cert_expiry_seconds > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway TLS certificate expires in less than 30 days"
+          description: "TLS certificate on {{ $labels.instance }} expires in {{ $value | humanizeDuration }}. Replace cert files for zero-downtime hot reload."
+
+      - alert: FactoryBridgeTLSCertCritical
+        expr: factorybridge_tls_cert_expiry_seconds < 7 * 86400
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gateway TLS certificate expires in less than 7 days (or expired)"
+          description: "Immediate action required: TLS certificate on {{ $labels.instance }} has {{ $value }} seconds remaining."

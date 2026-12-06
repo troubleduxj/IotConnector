@@ -111,6 +111,7 @@
     background-color: #0f172a;
   }
   :where(.dark) .bg-slate-50,
+  :where(.dark) .bg-slate-50\/60,
   :where(.dark) .bg-slate-50\/70,
   :where(.dark) .bg-slate-50\/80 {
     background-color: #162032;

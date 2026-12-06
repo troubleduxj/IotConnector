@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -59,6 +60,7 @@ type modbusDriver struct {
 	tid       uint16
 	unitID    byte
 	byteOrder string
+	rtuOverTCP bool
 }
 
 func newModbusDriver(channel Channel, tags []Tag, publish func(Sample), setStatus func(ChannelStatus)) Driver {
@@ -66,9 +68,12 @@ func newModbusDriver(channel Channel, tags []Tag, publish func(Sample), setStatu
 	if unitID == 0 {
 		unitID = 1
 	}
+	framing := strings.ToLower(strings.TrimSpace(stringParam(channel.Params, "framing", "tcp")))
+	rtu := framing == "rtu-over-tcp" || framing == "rtu" || framing == "rtu_over_tcp"
 	return &modbusDriver{
 		channel: channel, tags: tags, publish: publish, setStatus: setStatus,
 		unitID: unitID, byteOrder: stringParam(channel.Params, "byteOrder32", "CDAB"),
+		rtuOverTCP: rtu,
 	}
 }
 
@@ -355,14 +360,83 @@ func (d *modbusDriver) ensureConnectedLocked(ctx context.Context) error {
 }
 
 func (d *modbusDriver) readLocked(ctx context.Context, function byte, offset, count uint16) ([]byte, error) {
+	pdu := make([]byte, 5)
+	pdu[0] = function
+	binary.BigEndian.PutUint16(pdu[1:3], offset)
+	binary.BigEndian.PutUint16(pdu[3:5], count)
+	respPDU, err := d.exchangePDULocked(ctx, pdu)
+	if err != nil {
+		return nil, err
+	}
+	if len(respPDU) < 2 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if respPDU[0] == function|0x80 {
+		return nil, &modbusExceptionError{function: function, code: respPDU[1]}
+	}
+	if respPDU[0] != function {
+		return nil, fmt.Errorf("invalid Modbus response function %d (want %d)", respPDU[0], function)
+	}
+	byteCount := int(respPDU[1])
+	if len(respPDU) < 2+byteCount {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return respPDU[2 : 2+byteCount], nil
+}
+
+func (d *modbusDriver) writeSingleLocked(ctx context.Context, function byte, offset, value uint16) error {
+	pdu := make([]byte, 5)
+	pdu[0] = function
+	binary.BigEndian.PutUint16(pdu[1:3], offset)
+	binary.BigEndian.PutUint16(pdu[3:5], value)
+	respPDU, err := d.exchangePDULocked(ctx, pdu)
+	if err != nil {
+		return err
+	}
+	if len(respPDU) >= 2 && respPDU[0] == function|0x80 {
+		return &modbusExceptionError{function: function, code: respPDU[1]}
+	}
+	if len(respPDU) < 5 || respPDU[0] != function || binary.BigEndian.Uint16(respPDU[1:3]) != offset {
+		return fmt.Errorf("invalid Modbus write response")
+	}
+	return nil
+}
+
+func (d *modbusDriver) writeMultipleLocked(ctx context.Context, offset uint16, data []byte) error {
+	if len(data) == 0 || len(data)%2 != 0 || len(data) > 246 {
+		return fmt.Errorf("invalid Modbus register write length %d", len(data))
+	}
+	registers := uint16(len(data) / 2)
+	pdu := make([]byte, 6+len(data))
+	pdu[0] = 16
+	binary.BigEndian.PutUint16(pdu[1:3], offset)
+	binary.BigEndian.PutUint16(pdu[3:5], registers)
+	pdu[5] = byte(len(data))
+	copy(pdu[6:], data)
+	respPDU, err := d.exchangePDULocked(ctx, pdu)
+	if err != nil {
+		return err
+	}
+	if len(respPDU) >= 2 && respPDU[0] == 16|0x80 {
+		return &modbusExceptionError{function: 16, code: respPDU[1]}
+	}
+	if len(respPDU) < 5 || respPDU[0] != 16 || binary.BigEndian.Uint16(respPDU[1:3]) != offset || binary.BigEndian.Uint16(respPDU[3:5]) != registers {
+		return fmt.Errorf("invalid Modbus multiple write response")
+	}
+	return nil
+}
+
+// exchangePDULocked sends a Modbus PDU using either MBAP (TCP) or RTU-over-TCP (CRC-16) framing.
+func (d *modbusDriver) exchangePDULocked(ctx context.Context, pdu []byte) ([]byte, error) {
+	if d.rtuOverTCP {
+		return d.exchangeRTUOverTCPLocked(ctx, pdu)
+	}
 	d.tid++
-	request := make([]byte, 12)
+	request := make([]byte, 7+len(pdu))
 	binary.BigEndian.PutUint16(request[0:2], d.tid)
-	binary.BigEndian.PutUint16(request[4:6], 6)
+	binary.BigEndian.PutUint16(request[4:6], uint16(1+len(pdu)))
 	request[6] = d.unitID
-	request[7] = function
-	binary.BigEndian.PutUint16(request[8:10], offset)
-	binary.BigEndian.PutUint16(request[10:12], count)
+	copy(request[7:], pdu)
 	if err := d.roundTripLocked(ctx, request); err != nil {
 		return nil, err
 	}
@@ -376,68 +450,90 @@ func (d *modbusDriver) readLocked(ctx context.Context, function byte, offset, co
 	if respTID := binary.BigEndian.Uint16(response[0:2]); respTID != d.tid {
 		return nil, fmt.Errorf("Modbus transaction ID mismatch: got %d want %d", respTID, d.tid)
 	}
-	if response[7] == function|0x80 {
-		if len(response) < 9 {
-			return nil, io.ErrUnexpectedEOF
+	return response[7:], nil
+}
+
+func (d *modbusDriver) exchangeRTUOverTCPLocked(ctx context.Context, pdu []byte) ([]byte, error) {
+	frame := make([]byte, 1+len(pdu)+2)
+	frame[0] = d.unitID
+	copy(frame[1:1+len(pdu)], pdu)
+	crc := modbusCRC16(frame[:1+len(pdu)])
+	binary.LittleEndian.PutUint16(frame[1+len(pdu):], crc)
+	if err := d.roundTripLocked(ctx, frame); err != nil {
+		return nil, err
+	}
+	// Read RTU response header: [unitID, function]
+	prefix := make([]byte, 2)
+	if _, err := io.ReadFull(d.conn, prefix); err != nil {
+		return nil, err
+	}
+	if prefix[0] != d.unitID {
+		return nil, fmt.Errorf("Modbus RTU unit ID mismatch: got %d want %d", prefix[0], d.unitID)
+	}
+	fn := prefix[1]
+	var body []byte
+	switch {
+	case fn&0x80 != 0:
+		// Exception response: [excCode, crcLo, crcHi]
+		body = make([]byte, 3)
+	case fn == 1 || fn == 2 || fn == 3 || fn == 4:
+		// Read response: [byteCount] followed by [data(byteCount), crcLo, crcHi]
+		bcBuf := make([]byte, 1)
+		if _, err := io.ReadFull(d.conn, bcBuf); err != nil {
+			return nil, err
 		}
-		return nil, &modbusExceptionError{function: function, code: response[8]}
+		rest := make([]byte, int(bcBuf[0])+2)
+		if _, err := io.ReadFull(d.conn, rest); err != nil {
+			return nil, err
+		}
+		full := make([]byte, 0, 3+len(rest))
+		full = append(full, prefix...)
+		full = append(full, bcBuf[0])
+		full = append(full, rest...)
+		if err := verifyModbusRTUCRC(full); err != nil {
+			return nil, err
+		}
+		return full[1 : len(full)-2], nil
+	case fn == 5 || fn == 6 || fn == 15 || fn == 16:
+		// Write echo response: [addr(2), valOrQty(2), crcLo, crcHi]
+		body = make([]byte, 6)
+	default:
+		return nil, fmt.Errorf("unsupported Modbus RTU response function %d", fn)
 	}
-	if response[7] != function {
-		return nil, fmt.Errorf("invalid Modbus response")
+	if _, err := io.ReadFull(d.conn, body); err != nil {
+		return nil, err
 	}
-	byteCount := int(response[8])
-	if len(response) < 9+byteCount {
-		return nil, io.ErrUnexpectedEOF
+	full := append(prefix, body...)
+	if err := verifyModbusRTUCRC(full); err != nil {
+		return nil, err
 	}
-	return response[9 : 9+byteCount], nil
+	return full[1 : len(full)-2], nil
 }
 
-func (d *modbusDriver) writeSingleLocked(ctx context.Context, function byte, offset, value uint16) error {
-	d.tid++
-	request := make([]byte, 12)
-	binary.BigEndian.PutUint16(request[0:2], d.tid)
-	binary.BigEndian.PutUint16(request[4:6], 6)
-	request[6] = d.unitID
-	request[7] = function
-	binary.BigEndian.PutUint16(request[8:10], offset)
-	binary.BigEndian.PutUint16(request[10:12], value)
-	if err := d.roundTripLocked(ctx, request); err != nil {
-		return err
+// modbusCRC16 computes the standard Modbus RTU CRC-16/IBM (poly 0xA001, init 0xFFFF).
+func modbusCRC16(data []byte) uint16 {
+	var crc uint16 = 0xFFFF
+	for _, b := range data {
+		crc ^= uint16(b)
+		for i := 0; i < 8; i++ {
+			if crc&0x0001 != 0 {
+				crc = (crc >> 1) ^ 0xA001
+			} else {
+				crc >>= 1
+			}
+		}
 	}
-	response, err := d.readResponseLocked(ctx)
-	if err != nil {
-		return err
-	}
-	if len(response) < 12 || response[7] != function || binary.BigEndian.Uint16(response[8:10]) != offset {
-		return fmt.Errorf("invalid Modbus write response")
-	}
-	return nil
+	return crc
 }
 
-func (d *modbusDriver) writeMultipleLocked(ctx context.Context, offset uint16, data []byte) error {
-	if len(data) == 0 || len(data)%2 != 0 || len(data) > 246 {
-		return fmt.Errorf("invalid Modbus register write length %d", len(data))
+func verifyModbusRTUCRC(frame []byte) error {
+	if len(frame) < 4 {
+		return io.ErrUnexpectedEOF
 	}
-	d.tid++
-	registers := uint16(len(data) / 2)
-	request := make([]byte, 13+len(data))
-	binary.BigEndian.PutUint16(request[0:2], d.tid)
-	binary.BigEndian.PutUint16(request[4:6], uint16(7+len(data)))
-	request[6] = d.unitID
-	request[7] = 16
-	binary.BigEndian.PutUint16(request[8:10], offset)
-	binary.BigEndian.PutUint16(request[10:12], registers)
-	request[12] = byte(len(data))
-	copy(request[13:], data)
-	if err := d.roundTripLocked(ctx, request); err != nil {
-		return err
-	}
-	response, err := d.readResponseLocked(ctx)
-	if err != nil {
-		return err
-	}
-	if len(response) < 12 || response[7] != 16 || binary.BigEndian.Uint16(response[8:10]) != offset || binary.BigEndian.Uint16(response[10:12]) != registers {
-		return fmt.Errorf("invalid Modbus multiple write response")
+	want := modbusCRC16(frame[:len(frame)-2])
+	got := binary.LittleEndian.Uint16(frame[len(frame)-2:])
+	if got != want {
+		return fmt.Errorf("Modbus RTU CRC mismatch: got 0x%04X want 0x%04X", got, want)
 	}
 	return nil
 }

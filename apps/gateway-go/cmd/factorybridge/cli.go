@@ -50,6 +50,10 @@ func init() {
 	register(command{name: "config", summary: "查看与导出 gateway.db 中保存的配置版本（list/export）", run: cmdConfig})
 	register(command{name: "user", summary: "管理用户（create/list/passwd/role/unlock/disable/enable/delete）", run: cmdUser})
 	register(command{name: "mcp", summary: "启动本地 stdio ↔ 网关 /mcp 的 MCP 协议桥接（供桌面 AI Agent 调用）", run: cmdMCP})
+	register(command{name: "doctor", summary: "现场环境与运行前自检（目录权限、加密密钥、SQLite 完整性、TLS 证书与端口）", run: cmdDoctor})
+	register(command{name: "backup", summary: "在线热备份数据目录（SQLite VACUUM INTO + 配置 + 密钥 + TLS + SHA256SUMS）", run: cmdBackup})
+	register(command{name: "restore", summary: "校验 SHA256SUMS 并从备份归档恢复数据目录", run: cmdRestore})
+	register(command{name: "healthcheck", summary: "探测 /api/health 健康状态（供容器 HEALTHCHECK 或脚本使用）", run: cmdHealthcheck})
 	register(command{name: "version", summary: "显示版本、提交号与构建时间", run: cmdVersion})
 	register(command{name: "help", summary: "显示帮助", run: cmdHelp})
 }

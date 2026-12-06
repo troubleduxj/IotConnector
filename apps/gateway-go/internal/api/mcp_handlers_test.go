@@ -496,3 +496,24 @@ func TestMCPWriteGuardrailsAuditAndWebRouting(t *testing.T) {
 		t.Fatalf("expected 503 when MCP disabled, got %d: %s", recWhenOff.Code, recWhenOff.Body.String())
 	}
 }
+
+func TestMCPRateLimiting(t *testing.T) {
+	ctx := context.Background()
+	engine := acquisition.NewEngine(nil, nil, nil)
+	defer func() { _ = engine.Stop(ctx) }()
+	server := NewServerWithOptions(config.Config{
+		Raw: map[string]any{"mcp": map[string]any{"enabled": true, "rateLimitPerMin": float64(3)}},
+	}, engine, SecurityOptions{ViewerToken: "tok-v"})
+	handler := server.Handler()
+
+	for i := 1; i <= 3; i++ {
+		rec := postMCP(t, handler, "tok-v", "", map[string]any{"jsonrpc": "2.0", "id": i, "method": "ping"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("call %d expected 200, got %d: %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	recLimited := postMCP(t, handler, "tok-v", "", map[string]any{"jsonrpc": "2.0", "id": 4, "method": "ping"})
+	if recLimited.Code != http.StatusTooManyRequests || recLimited.Header().Get("Retry-After") == "" {
+		t.Fatalf("4th call expected 429 with Retry-After, got %d (%s)", recLimited.Code, recLimited.Body.String())
+	}
+}

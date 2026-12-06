@@ -36,15 +36,19 @@ type MCPConfig struct {
 	Enabled            bool     `json:"enabled"`
 	AllowWriteTools    bool     `json:"allowWriteTools"`
 	RequireEngBounds   bool     `json:"requireEngBounds"`
+	RateLimitPerMin    int      `json:"rateLimitPerMin"`
 	WritableChannelIDs []string `json:"writableChannelIds"`
 	WritableTagIDs     []string `json:"writableTagIds"`
 }
+
+const defaultMCPRateLimitPerMin = 120
 
 func defaultMCPConfig() MCPConfig {
 	return MCPConfig{
 		Enabled:            true,
 		AllowWriteTools:    false,
 		RequireEngBounds:   true,
+		RateLimitPerMin:    defaultMCPRateLimitPerMin,
 		WritableChannelIDs: []string{},
 		WritableTagIDs:     []string{},
 	}
@@ -64,6 +68,9 @@ func (s *Server) mcpConfig() MCPConfig {
 	}
 	if v, ok := raw["requireEngBounds"].(bool); ok {
 		cfg.RequireEngBounds = v
+	}
+	if v, ok := raw["rateLimitPerMin"].(float64); ok && v >= 1 {
+		cfg.RateLimitPerMin = clampInt(int(v), defaultMCPRateLimitPerMin, 1, 6000)
 	}
 	cfg.WritableChannelIDs = uniqueNonEmptyStrings(extractStringList(raw["writableChannelIds"]))
 	cfg.WritableTagIDs = uniqueNonEmptyStrings(extractStringList(raw["writableTagIds"]))
@@ -359,6 +366,7 @@ func (s *Server) updateMCPConfig(w http.ResponseWriter, r *http.Request) {
 		Enabled            *bool    `json:"enabled"`
 		AllowWriteTools    *bool    `json:"allowWriteTools"`
 		RequireEngBounds   *bool    `json:"requireEngBounds"`
+		RateLimitPerMin    *int     `json:"rateLimitPerMin"`
 		WritableChannelIDs []string `json:"writableChannelIds"`
 		WritableTagIDs     []string `json:"writableTagIds"`
 	}
@@ -378,6 +386,9 @@ func (s *Server) updateMCPConfig(w http.ResponseWriter, r *http.Request) {
 	if body.RequireEngBounds != nil {
 		next.RequireEngBounds = *body.RequireEngBounds
 	}
+	if body.RateLimitPerMin != nil {
+		next.RateLimitPerMin = clampInt(*body.RateLimitPerMin, defaultMCPRateLimitPerMin, 1, 6000)
+	}
 	if body.WritableChannelIDs != nil {
 		next.WritableChannelIDs = uniqueNonEmptyStrings(body.WritableChannelIDs)
 	}
@@ -388,6 +399,7 @@ func (s *Server) updateMCPConfig(w http.ResponseWriter, r *http.Request) {
 		"enabled":            next.Enabled,
 		"allowWriteTools":    next.AllowWriteTools,
 		"requireEngBounds":   next.RequireEngBounds,
+		"rateLimitPerMin":    next.RateLimitPerMin,
 		"writableChannelIds": next.WritableChannelIDs,
 		"writableTagIds":     next.WritableTagIDs,
 	})

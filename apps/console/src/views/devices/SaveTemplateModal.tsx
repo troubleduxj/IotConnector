@@ -45,7 +45,7 @@ export default function SaveTemplateModal({
   const [name, setName] = useState('');
   const [vendor, setVendor] = useState('');
   const [model, setModel] = useState('');
-  const [category, setCategory] = useState('自定义');
+  const [category, setCategory] = useState(() => t('dev.tpl.defaultCategory'));
   const [protocol, setProtocol] = useState<Protocol>('Modbus TCP');
   const [defaultPortText, setDefaultPortText] = useState('502');
   const [pollMsText, setPollMsText] = useState('1000');
@@ -56,21 +56,21 @@ export default function SaveTemplateModal({
   useEffect(() => {
     if (!open) return;
     if (mode === 'from_channel' && sourceChannel) {
-      setName(`${sourceChannel.name} 标准模板`);
+      setName(t('dev.tpl.stdTemplateName', { name: sourceChannel.name }));
       setVendor('');
       setModel('');
-      setCategory('自定义');
+      setCategory(t('dev.tpl.defaultCategory'));
       setProtocol(sourceChannel.protocol as Protocol);
       setDefaultPortText(String(sourceChannel.port));
       setPollMsText(String(sourceChannel.pollIntervalMs));
-      setDescription(`提取自通道 ${sourceChannel.name}`);
+      setDescription(t('dev.tpl.extractedDesc', { name: sourceChannel.name }));
       return;
     }
     if (initialTemplate) {
-      setName(mode === 'create' ? `${initialTemplate.name} (副本)` : initialTemplate.name);
+      setName(mode === 'create' ? t('dev.tpl.copySuffix', { name: initialTemplate.name }) : initialTemplate.name);
       setVendor(initialTemplate.vendor ?? '');
       setModel(initialTemplate.model ?? '');
-      setCategory(initialTemplate.category ?? '自定义');
+      setCategory(initialTemplate.category ?? t('dev.tpl.defaultCategory'));
       setProtocol(initialTemplate.protocol as Protocol);
       setDefaultPortText(String(initialTemplate.defaultPort || 502));
       setPollMsText(String(initialTemplate.pollIntervalMs || 1000));
@@ -81,7 +81,7 @@ export default function SaveTemplateModal({
     setName('');
     setVendor('');
     setModel('');
-    setCategory('自定义');
+    setCategory(t('dev.tpl.defaultCategory'));
     setProtocol('Modbus TCP');
     setDefaultPortText('502');
     setPollMsText('1000');
@@ -108,7 +108,7 @@ export default function SaveTemplateModal({
           name: name.trim(),
           vendor: vendor.trim(),
           model: model.trim(),
-          category: category.trim() || '自定义',
+          category: category.trim() || t('dev.tpl.defaultCategory'),
           description: description.trim(),
         });
         await onSaved(saved);

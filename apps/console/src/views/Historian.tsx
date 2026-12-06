@@ -546,8 +546,8 @@ export default function Historian() {
                 >
                   <option value="">
                     {activeSourceId
-                      ? `${readableSinks.find((s) => s.id === activeSourceId)?.name ?? activeSourceId} (默认)`
-                      : '默认主源'}
+                      ? t('hist.defaultSuffix', { name: readableSinks.find((s) => s.id === activeSourceId)?.name ?? activeSourceId })
+                      : t('hist.defaultSource')}
                   </option>
                   {readableSinks.map((sk) => (
                     <option key={sk.id} value={sk.id}>

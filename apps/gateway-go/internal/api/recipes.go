@@ -199,9 +199,13 @@ func (s *Server) downloadRecipe(w http.ResponseWriter, r *http.Request) {
 			results = append(results, map[string]any{"tagId": item.TagID, "value": item.Value, "ok": false, "error": "tag not found"})
 			continue
 		}
-		writeCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		err := s.engine.Write(writeCtx, item.TagID, decodeAnyValue(item.Value))
-		cancel()
+		val := decodeAnyValue(item.Value)
+		err := s.ValidateTagWriteBounds(item.TagID, val)
+		if err == nil {
+			writeCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			err = s.engine.Write(writeCtx, item.TagID, val)
+			cancel()
+		}
 		if err == nil {
 			okCount++
 			s.shadowStore.SetDesired(item.TagID, item.Value, who)

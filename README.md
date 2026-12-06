@@ -12,7 +12,7 @@ Factory Bridge 是一套工业物联网（IIoT）边缘网关：基于纯 Go（`
 ## 功能
 
 - **12 种南向协议（纯 Go 原生驱动，零 CGO）**：
-  - 工业控制与仪表：Siemens S7、Modbus TCP、Mitsubishi MELSEC、Omron FINS、EtherNet/IP（Rockwell）、MQTT、SNMP、BACnet/IP、IEC 60870-5-104。
+  - 工业控制与仪表：Siemens S7、**Modbus TCP / RTU over TCP**（CRC-16 适配串口服务器 RS-485 仪表）、Mitsubishi MELSEC、Omron FINS、EtherNet/IP（Rockwell）、MQTT、SNMP、BACnet/IP、IEC 60870-5-104。
   - **OPC UA 工业增强**：支持 Subscription 推送与轮询双模式、`GetEndpoints` 自动发现、`SignAndEncrypt` 安全信道与客户端 X.509 证书自动签发/下载、地址空间节点树懒加载浏览及勾选一键批量建点。
   - **SQL / RDB 只读采集**：支持 MySQL、PostgreSQL、SQL Server、SQLite 四引擎只读查询、表结构探查与高水位游标断点续采。
   - **HTTP / REST API 采集**：支持主动轮询与被动 Webhook 推流接入、Basic / Bearer / API Key / OAuth2 鉴权、JSONPath 字段提取、游标分页与实时联调探测。
@@ -22,9 +22,9 @@ Factory Bridge 是一套工业物联网（IIoT）边缘网关：基于纯 Go（`
 - **采集调度与位号质量**：按通道周期错峰调度、一键重均衡、每通道实时收发帧/明文追踪/平均周期延迟统计；单点读失败仅标记该位号 `Bad`，不拖垮整条通道；修改配置只热重载受影响通道。
 - **历史查询**：多位号同屏对比、跨数据源切换、原始值与归一化刻度、统计包络（最小、最大、均值、标准差），导出 PNG、SVG、CSV。
 - **告警与通知**：高限、低限、偏差、变化率四类规则、重复抑制与风暴限流、确认机制；支持 Webhook、钉钉、企业微信、邮件通知。
-- **北向 MQTT / Sparkplug B 与设备影子**：NBIRTH、DBIRTH、DDATA、NDEATH 离线队列续传；设备影子同步跟踪 `reported` 与 `desired` 偏差。
+- **北向 MQTT / Sparkplug B 与设备影子**：NBIRTH、DBIRTH、DDATA、NDEATH 离线队列续传，支持自定义企业 CA 与 mTLS 双向认证；设备影子同步跟踪 `reported` 与 `desired` 偏差。
 - **配方与边缘脚本**：工艺配方版本管理与一键下发追溯；边缘脚本基于 goja 在隔离子进程运行（1 秒超时、64 MB 内存上限、连续失败自动停用），控制台内置 **CodeMirror 6** 语法高亮与实时位号自动补全编辑器。
-- **工业级安全与可运维性**：四级 RBAC（`viewer` / `operator` / `engineer` / `admin`，124 条路由全矩阵校验）、严格 CSP（`script-src 'self'` 零违规）、亮/暗双模式控制台、只写不读密钥脱敏、一次性 WS 票据、登录失败锁定、非回环强制 HTTPS、客户端网段白名单、配置版本回滚、OpenAPI 3.0.3 自动生成与全量审计日志。
+- **工业级安全与可运维性**：四级 RBAC（`viewer` / `operator` / `engineer` / `admin`，124 条路由全矩阵校验）、**AES-256-GCM 静态密钥加密**（`FB_MASTER_KEY` / `<dataDir>/master.key`）、全写入口 `engMin`/`engMax` 硬校验、**TLS 证书零停机热重载与到期指标**、严格 CSP（`script-src 'self'` 零违规）、亮/暗双模式与 100% 中英双语控制台、只写不读密钥脱敏、一次性 WS 票据、登录失败锁定、非回环强制 HTTPS、客户端网段白名单、配置版本回滚、OpenAPI 3.0.3 自动生成、全量审计日志及 `doctor`/`backup`/`restore`/`healthcheck` 运维 CLI。
 
 ---
 
@@ -169,13 +169,17 @@ factorybridge service start
 ## 命令行
 
 ```
-factorybridge run       前台运行网关
-factorybridge mcp       启动本地 stdio ↔ 网关 /mcp 的 MCP 协议桥接（供桌面 AI Agent 调用）
-factorybridge service   安装、卸载、启停系统服务（Windows 服务或 systemd）
-factorybridge user      管理用户（create / list / passwd / role / unlock / disable / enable / delete）
-factorybridge config    查看与导出配置版本（list / export）
-factorybridge migrate   把旧 JSON 状态文件导入 gateway.db
-factorybridge version   显示版本、提交号与构建时间
+factorybridge run         前台运行网关
+factorybridge mcp         启动本地 stdio ↔ 网关 /mcp 的 MCP 协议桥接（供桌面 AI Agent 调用）
+factorybridge doctor      现场环境与上线前自检（权限、静态加密、SQLite 完整性、TLS 证书与端口）
+factorybridge backup      在线一致热备份（SQLite VACUUM INTO + 配置 + master.key + TLS + SHA256SUMS）
+factorybridge restore     校验 SHA256SUMS 并从备份归档恢复数据目录
+factorybridge healthcheck 探测 /api/health 健康状态（distroless Docker 镜像内置 HEALTHCHECK）
+factorybridge service     安装、卸载、启停系统服务（Windows 服务或 systemd）
+factorybridge user        管理用户（create / list / passwd / role / unlock / disable / enable / delete）
+factorybridge config      查看、导出与回滚配置版本（list / export / rollback）
+factorybridge migrate     把旧 JSON 状态文件导入 gateway.db
+factorybridge version     显示版本、提交号与构建时间
 ```
 
 每个命令加 `-h` 查看参数。退出码：0 成功，1 运行错误，2 参数错误，3 配置错误。

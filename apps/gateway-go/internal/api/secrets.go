@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/factorybridge/iotconnector/gateway-go/internal/config"
 	"github.com/factorybridge/iotconnector/gateway-go/internal/domain"
 )
 
@@ -11,26 +12,9 @@ import (
 // PUT 时若这些键为空字符串或缺省，保留已存的值。
 // 控制台原样回传它读到的配置，所以空值回传不会抹掉密钥。
 //
-// 键名不区分大小写，按路径末段匹配，覆盖 notifications.email.password、
-// notifications.dingtalk.secret、northbound.password 等。
-var secretKeys = map[string]bool{
-	"password":     true,
-	"secret":       true,
-	"token":        true,
-	"apikey":       true,
-	"ingesttoken":  true,
-	"passwordhash": true,
-	"community":    true,
-}
-
-// webhook 地址本身就是凭据（钉钉、企微的 access_token 在 URL 里），同样只写不读。
-var secretURLKeys = map[string]bool{
-	"webhookurl": true,
-}
-
+// 键名集合与 config.IsSecretKey 保持单一数据源，同时覆盖只写不读脱敏与 AES-256-GCM 静态加密。
 func isSecretKey(key string) bool {
-	lower := strings.ToLower(key)
-	return secretKeys[lower] || secretURLKeys[lower]
+	return config.IsSecretKey(key)
 }
 
 // redactSecrets 返回深拷贝，敏感字段置空并加 <key>Set 标记；同时剥离 URL 字段内嵌凭据。不修改输入。

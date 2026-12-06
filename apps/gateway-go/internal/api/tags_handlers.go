@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -482,6 +483,29 @@ func (s *Server) liveTags(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, wireSamples(s.engine.Snapshot()))
 }
 
+// ValidateTagWriteBounds enforces configured engMin/engMax engineering limits on numeric writes.
+func (s *Server) ValidateTagWriteBounds(tagID string, value acquisition.Value) error {
+	if value.Number == nil {
+		return nil
+	}
+	num := *value.Number
+	if math.IsNaN(num) || math.IsInf(num, 0) {
+		return fmt.Errorf("write value must be a finite number")
+	}
+	for _, tag := range s.cfg().Tags {
+		if tag.ID == tagID {
+			if tag.EngMin != nil && num < *tag.EngMin {
+				return fmt.Errorf("value %v is below tag %q engMin (%v)", num, tag.Name, *tag.EngMin)
+			}
+			if tag.EngMax != nil && num > *tag.EngMax {
+				return fmt.Errorf("value %v exceeds tag %q engMax (%v)", num, tag.Name, *tag.EngMax)
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
 func (s *Server) writeTag(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Value json.RawMessage `json:"value"`
@@ -496,11 +520,17 @@ func (s *Server) writeTag(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	tagID := r.PathValue("tagID")
+	if boundsErr := s.ValidateTagWriteBounds(tagID, value); boundsErr != nil {
+		s.recordWrite(r, tagID, value, boundsErr)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": boundsErr.Error()})
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if err := s.engine.Write(ctx, r.PathValue("tagID"), value); err != nil {
-		s.recordWrite(r, r.PathValue("tagID"), value, err)
+	if err := s.engine.Write(ctx, tagID, value); err != nil {
+		s.recordWrite(r, tagID, value, err)
 		status := http.StatusBadGateway
 		if strings.Contains(strings.ToLower(err.Error()), "unknown tag") {
 			status = http.StatusNotFound
@@ -508,8 +538,8 @@ func (s *Server) writeTag(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	s.recordWrite(r, r.PathValue("tagID"), value, nil)
-	s.shadowStore.SetDesired(r.PathValue("tagID"), wireValue(value), actor(r))
+	s.recordWrite(r, tagID, value, nil)
+	s.shadowStore.SetDesired(tagID, wireValue(value), actor(r))
 	s.scheduleShadowPublish()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

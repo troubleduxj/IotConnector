@@ -29,18 +29,51 @@ type Store struct {
 	Path string
 	// db 非空时以 gateway.db 中的版本为准，config.json 为镜像（G6）。
 	db           *db.DB
+	cipher       *SecretCipher
+	keySource    string
 	keepVersions int
 	importedEdit bool
 }
 
 // NewStore 只读写 config.json（测试、离线工具，以及未打开状态库的场景）。
 func NewStore(dir string) Store {
-	return Store{Dir: dir, Path: filepath.Join(dir, "config.json")}
+	s := Store{Dir: dir, Path: filepath.Join(dir, "config.json")}
+	if c, src, err := LoadOrCreateMasterKey(dir, false); err == nil && c != nil {
+		s.cipher = c
+		s.keySource = src
+	}
+	return s
 }
 
 // NewStoreDB 以 gateway.db 为准保存配置版本，config.json 每次同步写出（G6）。
 func NewStoreDB(dir string, database *db.DB) *Store {
-	return &Store{Dir: dir, Path: filepath.Join(dir, "config.json"), db: database, keepVersions: DefaultKeepVersions}
+	s := &Store{Dir: dir, Path: filepath.Join(dir, "config.json"), db: database, keepVersions: DefaultKeepVersions}
+	if c, src, err := LoadOrCreateMasterKey(dir, false); err == nil && c != nil {
+		s.cipher = c
+		s.keySource = src
+	}
+	return s
+}
+
+// SetCipher sets an explicit SecretCipher on the store.
+func (s *Store) SetCipher(c *SecretCipher, source string) {
+	s.cipher = c
+	s.keySource = source
+}
+
+// KeySource returns the active master key source (e.g. "env:FB_MASTER_KEY" or path to master.key), or empty when plaintext.
+func (s *Store) KeySource() string { return s.keySource }
+
+// EnableAtRestEncryption activates AES-256-GCM at-rest secret encryption, auto-creating
+// <Dir>/master.key (0600) when FB_MASTER_KEY is unset.
+func (s *Store) EnableAtRestEncryption() (string, error) {
+	c, src, err := LoadOrCreateMasterKey(s.Dir, true)
+	if err != nil {
+		return "", err
+	}
+	s.cipher = c
+	s.keySource = src
+	return src, nil
 }
 
 func (s *Store) Load() (Config, error) {
@@ -66,7 +99,7 @@ func (s *Store) loadFile() (Config, bool, error) {
 		}
 		return Config{}, false, fmt.Errorf("read config: %w", err)
 	}
-	cfg, err := parse(b)
+	cfg, err := parseWithCipher(b, s.cipher)
 	if err != nil {
 		return Config{}, true, err
 	}
@@ -75,12 +108,23 @@ func (s *Store) loadFile() (Config, bool, error) {
 
 // parse 解析配置 JSON 并执行 schema 迁移；未知字段保留在 Raw。
 func parse(b []byte) (Config, error) {
+	return parseWithCipher(b, nil)
+}
+
+func parseWithCipher(b []byte, c *SecretCipher) (Config, error) {
 	var raw map[string]any
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return Config{}, fmt.Errorf("parse config: %w", err)
 	}
 	if raw == nil {
 		raw = map[string]any{}
+	}
+	decrypted, err := decryptRawSecrets(c, raw)
+	if err != nil {
+		return Config{}, fmt.Errorf("decrypt config secrets: %w", err)
+	}
+	if decMap, ok := decrypted.(map[string]any); ok {
+		raw = decMap
 	}
 	if err := migrate(raw); err != nil {
 		return Config{}, err
@@ -102,32 +146,39 @@ func (s *Store) Save(cfg Config) error { return s.SaveAs(cfg, "") }
 
 // SaveAs 与 Save 相同，并记录修改者（用户名或来源，如 "api"、"restore"）。
 func (s *Store) SaveAs(cfg Config, actor string) error {
-	var sum string
-	if s.dbEnabled() {
-		body, err := encodeBody(cfg)
-		if err != nil {
-			return err
-		}
-		sum = digest(body)
-		if err := s.insertVersion(context.Background(), body, actor); err != nil {
-			return err
-		}
-	}
-	if err := s.writeFile(cfg); err != nil {
+	plainBody, err := encodeBody(cfg)
+	if err != nil {
 		return err
 	}
-	if s.dbEnabled() && sum != "" {
-		s.saveMirrorDigest(context.Background(), sum)
+	plainSum := digest(plainBody)
+	storedBody, err := s.encodeStorageBody(cfg)
+	if err != nil {
+		return err
+	}
+	if s.dbEnabled() {
+		if err := s.insertVersionWithDigest(context.Background(), storedBody, plainSum, actor); err != nil {
+			return err
+		}
+	}
+	if err := s.writeRawBytes(storedBody); err != nil {
+		return err
+	}
+	if s.dbEnabled() && plainSum != "" {
+		s.saveMirrorDigest(context.Background(), plainSum)
 	}
 	return nil
 }
 
-// writeFile 原子写出 config.json。
+// writeFile 原子写出 config.json（若启用了静态加密则自动加密敏感字段）。
 func (s *Store) writeFile(cfg Config) error {
-	b, err := encodeBody(cfg)
+	b, err := s.encodeStorageBody(cfg)
 	if err != nil {
 		return err
 	}
+	return s.writeRawBytes(b)
+}
+
+func (s *Store) writeRawBytes(b []byte) error {
 	if err := os.MkdirAll(s.Dir, 0o750); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}

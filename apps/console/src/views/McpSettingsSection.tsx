@@ -158,7 +158,7 @@ export default function McpSettingsSection() {
 
   const handleRevokeKey = async (k: AgentAPIKey) => {
     const ok = await confirmDialog({
-      title: `确认吊销 Agent API Key "${k.name}" (${k.prefix}…)？吊销后使用该密钥的外部 Agent 将立即断开。`,
+      title: t('sys.mcp.keyRevokeConfirm', { name: k.name, prefix: k.prefix }),
       danger: true,
       confirmText: t('sys.mcp.keyRevoke'),
     });

@@ -105,7 +105,7 @@ export default function CsvImportWizard({
       open={open}
       onClose={handleClose}
       title={`${t('dev.tags.importCsv')} · ${channel.name}`}
-      subtitle={`RFC-4180 CSV · ${channel.protocol}（列序：VariableName, Address, DataType, Unit, Scale, Offset, Description）`}
+      subtitle={t('csv.subtitle', { protocol: channel.protocol })}
       maxWidthClass="max-w-3xl"
       footer={
         <>
@@ -120,7 +120,7 @@ export default function CsvImportWizard({
               disabled={validRows.length === 0 || importing}
               onClick={() => void executeImport()}
             >
-              导入 {validRows.length} 条有效位号
+              {t('csv.importBtn', { n: validRows.length })}
             </Button>
           )}
         </>
@@ -145,10 +145,10 @@ export default function CsvImportWizard({
             <FileSpreadsheet className="w-5 h-5 text-indigo-600 dark:text-indigo-400 shrink-0" />
             <div className="min-w-0">
               <div className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
-                {fileName || '选择 CSV 位号表文件（支持 UTF-8、含引号逗号与 MQTT # 通配符）'}
+                {fileName || t('csv.pickPrompt')}
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                解析后将逐行按 {channel.protocol} 地址语法与数据类型校验，确认无误再写入网关
+                {t('csv.pickHint', { protocol: channel.protocol })}
               </div>
             </div>
           </div>
@@ -159,16 +159,16 @@ export default function CsvImportWizard({
             icon={<Upload className="w-3.5 h-3.5" />}
             onClick={() => fileRef.current?.click()}
           >
-            {fileName ? '重新选择文件' : '选择 CSV 文件'}
+            {fileName ? t('csv.repickBtn') : t('csv.pickBtn')}
           </Button>
         </div>
 
         {/* 校验统计汇总 */}
         {rows.length > 0 && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <Badge tone="neutral">共解析 {rows.length} 行</Badge>
-            <Badge tone="good" dot>有效 {validRows.length} 行</Badge>
-            {invalidRows.length > 0 && <Badge tone="bad" dot>校验失败 {invalidRows.length} 行（将自动跳过）</Badge>}
+            <Badge tone="neutral">{t('csv.statTotal', { n: rows.length })}</Badge>
+            <Badge tone="good" dot>{t('csv.statValid', { n: validRows.length })}</Badge>
+            {invalidRows.length > 0 && <Badge tone="bad" dot>{t('csv.statInvalid', { n: invalidRows.length })}</Badge>}
           </div>
         )}
 
@@ -178,7 +178,7 @@ export default function CsvImportWizard({
             <div className="flex items-center justify-between text-xs font-mono text-slate-600 dark:text-slate-300">
               <span className="inline-flex items-center gap-1.5">
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
-                正在批量写入网关…
+                {t('csv.writing')}
               </span>
               <span className="tabular-nums">{progress.done} / {progress.total}</span>
             </div>
@@ -202,13 +202,13 @@ export default function CsvImportWizard({
           >
             <div className="font-bold flex items-center gap-1.5">
               {result.failed.length === 0 ? <CheckCircle2 className="w-4 h-4" /> : <AlertTriangle className="w-4 h-4" />}
-              导入完成：成功 {result.okCount} 条，服务端失败 {result.failed.length} 条，预校验跳过 {invalidRows.length} 条
+              {t('csv.doneSummary', { ok: result.okCount, fail: result.failed.length, skip: invalidRows.length })}
             </div>
             {result.failed.length > 0 && (
               <ul className="list-disc pl-5 space-y-0.5 font-mono text-[11px]">
                 {result.failed.map((f) => (
                   <li key={f.lineNumber}>
-                    第 {f.lineNumber} 行 ({f.name})：{f.reason}
+                    {t('csv.failRow', { line: f.lineNumber, name: f.name, reason: f.reason })}
                   </li>
                 ))}
               </ul>
@@ -223,11 +223,11 @@ export default function CsvImportWizard({
               <table className="w-full text-left text-xs">
                 <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-500 dark:text-slate-400">
                   <tr>
-                    <th className="px-3 py-2">行号</th>
+                    <th className="px-3 py-2">{t('csv.colLine')}</th>
                     <th className="px-3 py-2">{t('dev.col.name')}</th>
                     <th className="px-3 py-2">{t('dev.col.address')}</th>
                     <th className="px-3 py-2">{t('dev.col.type')}</th>
-                    <th className="px-3 py-2">校验结果</th>
+                    <th className="px-3 py-2">{t('csv.colResult')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -242,7 +242,7 @@ export default function CsvImportWizard({
                       <td className="px-3 py-2 font-mono text-slate-600 dark:text-slate-300">{row.dataType}</td>
                       <td className="px-3 py-2">
                         {row.valid ? (
-                          <span className="text-emerald-600 dark:text-emerald-400 font-semibold">✓ 通过</span>
+                          <span className="text-emerald-600 dark:text-emerald-400 font-semibold">{t('csv.pass')}</span>
                         ) : (
                           <span className="text-rose-600 dark:text-rose-400 font-semibold">✗ {row.errors.join('；')}</span>
                         )}
@@ -254,7 +254,7 @@ export default function CsvImportWizard({
             </div>
             {rows.length > 200 && (
               <div className="px-3 py-2 bg-slate-50 dark:bg-slate-800/60 text-[11px] text-slate-500 dark:text-slate-400 border-t border-slate-200 dark:border-slate-800">
-                仅预览前 200 行，实际将导入全部 {validRows.length} 条有效位号。
+                {t('csv.previewCap', { n: validRows.length })}
               </div>
             )}
           </div>

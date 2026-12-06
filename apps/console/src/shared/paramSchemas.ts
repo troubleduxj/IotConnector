@@ -28,6 +28,17 @@ export interface ParamField {
 
 export const PROTOCOL_PARAM_SCHEMAS: Partial<Record<Protocol, ParamField[]>> = {
   'Modbus TCP': [
+    {
+      key: 'framing',
+      label: 'Transport Framing',
+      type: 'select',
+      default: 'tcp',
+      options: [
+        { value: 'tcp', label: 'Modbus TCP (MBAP)' },
+        { value: 'rtu-over-tcp', label: 'Modbus RTU over TCP (CRC-16 / Serial Server)' },
+      ],
+      help: 'Standard Ethernet PLC uses TCP; RS-485 serial-to-Ethernet gateways use RTU over TCP',
+    },
     { key: 'slaveId', label: 'Slave / Unit ID', type: 'number', min: 1, max: 247, default: 1, required: true },
     {
       key: 'byteOrder32',

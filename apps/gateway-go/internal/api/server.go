@@ -65,6 +65,8 @@ type Server struct {
 	scriptEngine        *scriptEngine
 	mcpKeys             *mcpKeyStore
 	mcpServer           *mcp.Server
+	mcpLimiter          *mcpRateLimiter
+	tlsCertExpiry       func() (float64, bool)
 	// runtime 负责采集样本的分发（F6），HTTP 处理函数不再直接参与。
 	runtime *Runtime
 }
@@ -94,10 +96,11 @@ type SecurityOptions struct {
 	Storage        *storage.Writer
 	StorageManager *storage.Manager
 	ShadowFile     string
-	CORSOrigins   []string
-	ListenPort    int
-	FailureLimit  int
-	FailureWindow time.Duration
+	CORSOrigins       []string
+	ListenPort        int
+	FailureLimit      int
+	FailureWindow     time.Duration
+	TLSCertExpiryFunc func() (float64, bool)
 }
 
 type Role = auth.Role
@@ -172,8 +175,9 @@ func NewServerWithOptions(cfg config.Config, engine *acquisition.Engine, options
 		historyStore: newHistoryStore(state, options.HistoryFile),
 		alarms:       newAlarmManager(cfg.Raw["alarms"]),
 		storage:      options.Storage,
-		storageMgr:   options.StorageManager,
-		shadowStore:  newShadowStore(options),
+		storageMgr:    options.StorageManager,
+		shadowStore:   newShadowStore(options),
+		tlsCertExpiry: options.TLSCertExpiryFunc,
 	}
 	if server.storageMgr == nil {
 		var envBoot *storage.SinkConfig
@@ -214,6 +218,7 @@ func NewServerWithOptions(cfg config.Config, engine *acquisition.Engine, options
 	server.scriptEngine.configure()
 	server.mcpKeys = newMCPKeyStore(options.StateDB)
 	server.mcpServer = server.buildMCPServer()
+	server.mcpLimiter = newMCPRateLimiter()
 	server.runtime = &Runtime{server: server}
 	engine.SetOnSample(server.runtime.onSample)
 	engine.SetOnStatus(func(status acquisition.ChannelStatus) {

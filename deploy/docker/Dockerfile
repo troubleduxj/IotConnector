@@ -13,6 +13,7 @@ COPY --chown=65532:65532 deploy/docker/data/ /data/
 VOLUME ["/data"]
 EXPOSE 18080
 USER nonroot:nonroot
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/opt/factorybridge/factorybridge", "healthcheck", "--url", "https://127.0.0.1:18080/api/health", "--insecure"]
 ENTRYPOINT ["/opt/factorybridge/factorybridge"]
 # 容器内监听 0.0.0.0 会触发 HTTPS（自签名证书写在 /data/tls）。compose 只把端口映射到宿主回环地址。
 CMD ["run", "--data-dir", "/data", "--host", "0.0.0.0", "--port", "18080"]

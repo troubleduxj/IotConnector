@@ -2,6 +2,8 @@ package northbound
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -41,6 +43,10 @@ type Config struct {
 	URL, Username, Password, GroupID, EdgeNodeID string
 	DataFlushMs                                  int
 	LegacyCmdTopic                               bool
+	CACert                                       string
+	ClientCert                                   string
+	ClientKey                                    string
+	InsecureSkipVerify                           bool
 }
 type Status struct {
 	Connected     bool   `json:"connected"`
@@ -92,19 +98,24 @@ func ConfigFromRaw(root any) Config {
 	}
 	enabled, _ := values["enabled"].(bool)
 	legacyCmd, _ := values["legacyCmdTopic"].(bool)
+	insecureSkip, _ := values["insecureSkipVerify"].(bool)
 	flush := 1000
 	if value, ok := values["dataFlushMs"].(float64); ok && value > 0 {
 		flush = int(value)
 	}
 	return Config{
-		Enabled:        enabled,
-		URL:            str("url", "mqtt://127.0.0.1:1883"),
-		Username:       str("username", ""),
-		Password:       str("password", ""),
-		GroupID:        str("groupId", "Factory"),
-		EdgeNodeID:     str("edgeNodeId", "FB_Edge_GW01"),
-		DataFlushMs:    flush,
-		LegacyCmdTopic: legacyCmd,
+		Enabled:            enabled,
+		URL:                str("url", "mqtt://127.0.0.1:1883"),
+		Username:           str("username", ""),
+		Password:           str("password", ""),
+		GroupID:            str("groupId", "Factory"),
+		EdgeNodeID:         str("edgeNodeId", "FB_Edge_GW01"),
+		DataFlushMs:        flush,
+		LegacyCmdTopic:     legacyCmd,
+		CACert:             str("caCert", ""),
+		ClientCert:         str("clientCert", ""),
+		ClientKey:          str("clientKey", ""),
+		InsecureSkipVerify: insecureSkip,
 	}
 }
 
@@ -351,6 +362,15 @@ func (p *Publisher) connect() {
 		opts.SetUsername(cfg.Username)
 		opts.SetPassword(cfg.Password)
 	}
+	if tlsCfg, err := buildTLSConfig(cfg, brokerURL); err != nil {
+		p.mu.Lock()
+		p.status.Connected = false
+		p.status.LastError = "TLS config: " + err.Error()
+		p.mu.Unlock()
+		return
+	} else if tlsCfg != nil {
+		opts.SetTLSConfig(tlsCfg)
+	}
 	opts.SetWill(topic(cfg, "NDEATH", ""), string(will), 1, false)
 	opts.OnConnect = func(client mqtt.Client) {
 		p.mu.Lock()
@@ -409,9 +429,70 @@ func normalizeBrokerURL(raw string) string {
 		return "tcp://" + strings.TrimPrefix(raw, "mqtt://")
 	case strings.HasPrefix(raw, "mqtts://"):
 		return "ssl://" + strings.TrimPrefix(raw, "mqtts://")
+	case strings.HasPrefix(raw, "tls://"):
+		return "ssl://" + strings.TrimPrefix(raw, "tls://")
 	default:
 		return raw
 	}
+}
+
+func loadPEMOrFile(input string) ([]byte, error) {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if strings.Contains(trimmed, "-----BEGIN ") {
+		return []byte(trimmed), nil
+	}
+	return os.ReadFile(trimmed)
+}
+
+func buildTLSConfig(cfg Config, brokerURL string) (*tls.Config, error) {
+	lower := strings.ToLower(strings.TrimSpace(brokerURL))
+	usesTLS := strings.HasPrefix(lower, "ssl://") || strings.HasPrefix(lower, "tls://") || strings.HasPrefix(lower, "wss://")
+	hasCustom := strings.TrimSpace(cfg.CACert) != "" || strings.TrimSpace(cfg.ClientCert) != "" || strings.TrimSpace(cfg.ClientKey) != "" || cfg.InsecureSkipVerify
+	if !usesTLS && !hasCustom {
+		return nil, nil
+	}
+	tlsCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: cfg.InsecureSkipVerify, //nolint:gosec // Explicit operator opt-in for private/self-signed brokers
+	}
+	if strings.TrimSpace(cfg.CACert) != "" {
+		caPEM, err := loadPEMOrFile(cfg.CACert)
+		if err != nil {
+			return nil, fmt.Errorf("read caCert: %w", err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("invalid PEM in caCert")
+		}
+		tlsCfg.RootCAs = pool
+	}
+	hasCert := strings.TrimSpace(cfg.ClientCert) != ""
+	hasKey := strings.TrimSpace(cfg.ClientKey) != ""
+	if hasCert != hasKey {
+		return nil, fmt.Errorf("clientCert and clientKey must be set together for mTLS")
+	}
+	if hasCert && hasKey {
+		certPEM, err := loadPEMOrFile(cfg.ClientCert)
+		if err != nil {
+			return nil, fmt.Errorf("read clientCert: %w", err)
+		}
+		keyPEM, err := loadPEMOrFile(cfg.ClientKey)
+		if err != nil {
+			return nil, fmt.Errorf("read clientKey: %w", err)
+		}
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			return nil, fmt.Errorf("load mTLS key pair: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{pair}
+	}
+	return tlsCfg, nil
 }
 
 func (p *Publisher) handleMessage(_ mqtt.Client, message mqtt.Message) {

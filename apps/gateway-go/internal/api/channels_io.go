@@ -828,6 +828,7 @@ func openAPISchemas() map[string]any {
 				"enabled":            map[string]any{"type": "boolean"},
 				"allowWriteTools":    map[string]any{"type": "boolean"},
 				"requireEngBounds":   map[string]any{"type": "boolean"},
+				"rateLimitPerMin":    map[string]any{"type": "integer"},
 				"writableChannelIds": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"writableTagIds":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			},

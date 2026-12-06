@@ -1,0 +1,123 @@
+{
+  "title": "Factory Bridge — Industrial Edge Gateway",
+  "uid": "factorybridge-edge-v1",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["factorybridge", "iiot", "edge-gateway", "prometheus"],
+  "timezone": "browser",
+  "templating": {
+    "list": [
+      {
+        "name": "instance",
+        "type": "query",
+        "query": "label_values(factorybridge_process_uptime_seconds, instance)",
+        "refresh": 1,
+        "includeAll": false,
+        "multi": false
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Gateway Uptime",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        { "expr": "factorybridge_process_uptime_seconds{instance=\"$instance\"}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Online Channels",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "steps": [{ "color": "red", "value": 0 }, { "color": "green", "value": 1 }] } } },
+      "targets": [
+        { "expr": "factorybridge_acquisition_channels{instance=\"$instance\",state=\"online\"}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Samples / sec",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "ops" } },
+      "targets": [
+        { "expr": "rate(factorybridge_acquisition_samples_total{instance=\"$instance\"}[1m])", "refId": "A" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "TSDB Outbox Queued",
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "fieldConfig": { "defaults": { "thresholds": { "steps": [{ "color": "green", "value": 0 }, { "color": "orange", "value": 1000 }, { "color": "red", "value": 10000 }] } } },
+      "targets": [
+        { "expr": "factorybridge_storage_queue_items{instance=\"$instance\"}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Northbound MQTT",
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "fieldConfig": { "defaults": { "mappings": [{ "type": "value", "options": { "0": { "text": "OFF", "color": "orange" }, "1": { "text": "CONNECTED", "color": "green" } } }] } },
+      "targets": [
+        { "expr": "factorybridge_northbound_connected{instance=\"$instance\"}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "TLS Cert Expiry",
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "s", "thresholds": { "steps": [{ "color": "red", "value": 0 }, { "color": "orange", "value": 604800 }, { "color": "green", "value": 2592000 }] } } },
+      "targets": [
+        { "expr": "factorybridge_tls_cert_expiry_seconds{instance=\"$instance\"}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Per-Channel Poll Cycle Latency (ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "fieldConfig": { "defaults": { "unit": "ms" } },
+      "targets": [
+        { "expr": "factorybridge_channel_avg_cycle_ms{instance=\"$instance\"}", "legendFormat": "{{ name }} ({{ protocol }})", "refId": "A" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Per-Channel Sample Rate & Poll Errors",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        { "expr": "rate(factorybridge_channel_samples_total{instance=\"$instance\"}[1m])", "legendFormat": "samples/s · {{ name }}", "refId": "A" },
+        { "expr": "increase(factorybridge_channel_errors_total{instance=\"$instance\"}[5m])", "legendFormat": "errors/5m · {{ name }}", "refId": "B" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Multi-TSDB Sink Write Throughput & Outbox Backlog",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [
+        { "expr": "rate(factorybridge_storage_sink_written_total{instance=\"$instance\"}[1m])", "legendFormat": "written/s · {{ sink_id }} ({{ driver }})", "refId": "A" },
+        { "expr": "factorybridge_storage_sink_queue_items{instance=\"$instance\"}", "legendFormat": "queued · {{ sink_id }}", "refId": "B" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Go Runtime Memory & Goroutines",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        { "expr": "factorybridge_go_mem_alloc_bytes{instance=\"$instance\"} / 1024 / 1024", "legendFormat": "Heap Alloc (MiB)", "refId": "A" },
+        { "expr": "factorybridge_go_goroutines{instance=\"$instance\"}", "legendFormat": "Goroutines", "refId": "B" }
+      ]
+    }
+  ]
+}

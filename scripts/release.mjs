@@ -64,7 +64,9 @@ if (version.includes('dirty')) console.warn('warning: working tree has uncommitt
 
 if (!skipConsole) {
   console.log('\n=== console build ===');
-  run('pnpm', ['--config.script-shell=', '--filter', '@iotconnector/console', 'build']);
+  run('pnpm', isWin
+    ? ['--config.script-shell=', '--filter', '@iotconnector/console', 'build']
+    : ['--filter', '@iotconnector/console', 'build']);
 }
 if (!existsSync(path.join(consoleDist, 'index.html'))) {
   console.error('apps/console/dist/index.html not found; run without --skip-console');
